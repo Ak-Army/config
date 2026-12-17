@@ -3,20 +3,14 @@ package command
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"unicode"
 
 	"github.com/Ak-Army/cli"
 
 	"github.com/Ak-Army/config/crypto"
 )
-
-// errKIDLine refuses a kid that its own keyring line would not give back.
-var errKIDLine = errors.New("the keyring would not read it back as a key id")
 
 func init() {
 	cli.RootCommand().AddCommand("update", &update{})
@@ -39,8 +33,8 @@ func (c *update) Run(_ context.Context) error {
 	if c.KID == "" {
 		c.KID = defaultKID()
 	}
-	if !readsAsKID(c.KID) {
-		return c.refuse(errKIDLine)
+	if !crypto.ValidKeyID(c.KID) {
+		return c.refuse(errInvalidKID)
 	}
 	current, mode, err := c.readKeyring()
 	if err != nil {
@@ -59,15 +53,6 @@ func (c *update) Run(_ context.Context) error {
 	}
 	fmt.Fprintf(os.Stderr, "kid %s appended as inactive; move its line to the top to activate it\n", c.KID)
 	return nil
-}
-
-// readsAsKID reports whether the keyring parser reads kid back unchanged from
-// its line: it holds no '#' that starts a comment, no ':' that ends the kid and
-// no whitespace that the parser trims or splits lines on.
-func readsAsKID(kid string) bool {
-	return !strings.ContainsFunc(kid, func(r rune) bool {
-		return r == '#' || r == ':' || unicode.IsSpace(r)
-	})
 }
 
 // refuse returns the error of a kid the keyring cannot take, wrapping its cause.

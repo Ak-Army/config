@@ -251,6 +251,30 @@ func (s *CryptoTestSuite) TestNewErrors() {
 	s.Contains(err.Error(), "no decrypter and no error")
 }
 
+func (s *CryptoTestSuite) TestValidKeyIDAcceptsLettersDigitsAndPunctuation() {
+	s.True(crypto.ValidKeyID("Prod-2026.07_b"))
+}
+
+func (s *CryptoTestSuite) TestValidKeyIDRejectsEmpty() {
+	s.False(crypto.ValidKeyID(""))
+}
+
+func (s *CryptoTestSuite) TestValidKeyIDRejectsCommentMarker() {
+	s.False(crypto.ValidKeyID("#x"))
+}
+
+func (s *CryptoTestSuite) TestValidKeyIDRejectsWhitespace() {
+	s.False(crypto.ValidKeyID("v2 "))
+}
+
+func (s *CryptoTestSuite) TestValidKeyIDRejectsEntrySeparator() {
+	s.False(crypto.ValidKeyID("v1:v2"))
+}
+
+func (s *CryptoTestSuite) TestValidKeyIDRejectsTrailingLineBreak() {
+	s.False(crypto.ValidKeyID("v2\n"))
+}
+
 type decryptOnly struct{}
 
 func (decryptOnly) Decrypt(ciphertext []byte) ([]byte, error) { return ciphertext, nil }

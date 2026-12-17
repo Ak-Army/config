@@ -114,7 +114,8 @@ func (s *UpdateTestSuite) TestRunInvalidKIDRefused() {
 
 	_, err := s.run(c)
 
-	s.Require().EqualError(err, `kid "bad/kid" already exists or is invalid, pass -kid: line 2: invalid key id 'bad/kid'`)
+	s.Require().EqualError(err, `kid "bad/kid" already exists or is invalid, pass -kid: `+
+		`a key id holds only letters, digits, '.', '_' and '-'`)
 	s.Equal(original, s.readFile(ring))
 	s.requireNoTempFiles(s.dir)
 }
@@ -126,7 +127,8 @@ func (s *UpdateTestSuite) TestRunCommentKIDRefused() {
 
 	_, err := s.run(c)
 
-	s.Require().EqualError(err, `kid "#x" already exists or is invalid, pass -kid: the keyring would not read it back as a key id`)
+	s.Require().EqualError(err, `kid "#x" already exists or is invalid, pass -kid: `+
+		`a key id holds only letters, digits, '.', '_' and '-'`)
 	s.Equal(original, s.readFile(ring))
 	s.requireNoTempFiles(s.dir)
 }
@@ -138,7 +140,8 @@ func (s *UpdateTestSuite) TestRunPaddedKIDRefused() {
 
 	_, err := s.run(c)
 
-	s.Require().EqualError(err, `kid "v2 " already exists or is invalid, pass -kid: the keyring would not read it back as a key id`)
+	s.Require().EqualError(err, `kid "v2 " already exists or is invalid, pass -kid: `+
+		`a key id holds only letters, digits, '.', '_' and '-'`)
 	s.Equal(original, s.readFile(ring))
 }
 

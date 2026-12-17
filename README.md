@@ -256,22 +256,35 @@ with `-key`:
 
 ```sh
 # create a keyring holding one fresh 32-byte key
-# (-kid defaults to kid-<YYYYMMDD>; the keyring is written with mode 0600;
-# an existing keyring is kept and the command fails, unless -force overwrites
-# it and every key it holds)
+# (-kid defaults to kid-<YYYYMMDD> and takes letters, digits, '.', '_' and '-';
+# the keyring is written with mode 0600; an existing keyring is kept and the
+# command fails, unless -force overwrites it and every key it holds)
 configcrypt create -key config.keyring -kid prod-2026-07
 
-# encrypt a value with the active key
-configcrypt encrypt -key config.keyring -in "s3cr3t"
+# encrypt a value with the active key: -in - reads it from stdin (one trailing
+# "\n" or "\r\n" is dropped), which keeps it out of the process list and the
+# shell history; -in "<value>" works too, but warns on stderr
+printf %s "$SECRET" | configcrypt encrypt -key config.keyring -in -
 # -> ENC(prod-2026-07:4Yw3...base64...)
 
 # decrypt / inspect a value
 configcrypt decrypt -key config.keyring -in 'ENC(prod-2026-07:4Yw3...)'
 
-# decrypt every ENC(...) value of a whole config: preview on stdout,
-# or rewrite the file in place with -write
+# print a whole config with every ENC(...) value decrypted
 configcrypt decrypt -key config.keyring -file config.json
+# or turn every ENC(...) value of it back into a PLAIN(...) marker in place
+configcrypt decrypt -key config.keyring -file config.json -write
 ```
+
+`decrypt -write` leaves the file in the state
+[Encrypting an existing config](#encrypting-an-existing-config) starts from, so
+`encrypt -file` encrypts it again. The file then holds plaintext secrets: it is
+written with mode 0600 (through a symlink, the file the link points to).
+`-write` checks the markers it writes with the rule `encrypt -file` applies
+(see below), so a value whose marker would be ambiguous — its plaintext holds
+`\`, `"`, `'`, `)`, `PLAIN(`, `ENC(` or a line break, or the text after it on its line
+holds a `)` or does not start with a character closing the value — fails the
+run with its line and key id, and the file stays untouched.
 
 Programmatic encryption is available via `crypto.EncryptValue`.
 
@@ -301,10 +314,20 @@ replacement is textual, so it works for JSON, YAML and TOML alike, and the same
 run also re-keys the values that were already encrypted (see
 [Key rotation](#key-rotation)), which makes re-running it a no-op.
 
-The marker ends at the `)` that also closes the config value, so a secret may
-contain parentheses (`PLAIN(p@ss(w0rd))`) and a minified document may hold
-several markers on one line. A value spanning multiple lines cannot be marked —
-encrypt it with `encrypt -in` and paste the envelope in.
+The replacement encrypts the characters between `PLAIN(` and the first `)`
+that a character closing the config value follows (a quote, `,`, `}`, `]`,
+whitespace or the line end) as they stand in the file, not the value your
+parser would read. So a marker is **ambiguous**, and `encrypt -file` refuses
+the whole file naming its line (never its value), when it is not closed so on
+its own line, when its value holds `\`, `"`, `'`, `)`, `PLAIN(` or `ENC(`, or when
+another `)` follows it on its line before the next `PLAIN(` marker (the `)` of
+an `ENC(...)` value does not count). Every `PLAIN(` of the file, a comment
+included, must start such a marker. Encrypt such a value with `encrypt -in -`
+and paste the envelope in, as well as a value spanning multiple lines, which
+cannot be marked at all. A minified document may hold several markers on one
+line, also next to `ENC(...)` values. An `ENC(...)` envelope never spans lines
+or whitespace: an `ENC(` left open, say in a comment, is not an envelope and
+stays as it is.
 
 > **Careful:** the marker is a transient state. A `PLAIN(...)` value left in a
 > config is **not** loaded: the field reports an error via `store.Config()`, so
@@ -343,6 +366,17 @@ re-encrypted:
    [Encrypting an existing config](#encrypting-an-existing-config).
 4. Once no config references the old key id (`grep -r 'ENC(prod-2026-01:'`),
    remove its line from the keyring.
+
+### What the encryption protects
+
+- The keyring is the secret: keep it at mode 0600, readable only by the user
+  the service runs as. `create` writes it so and `update` keeps its permission
+  bits, but nothing checks them when the keyring is loaded.
+- An envelope is bound to its key, not to its field: no associated data ties
+  it to the field it was made for, so whoever can write the config source — a
+  file, or the keys of a Consul prefix — can copy an `ENC(...)` value from one
+  field into another, and the service decrypts it there. Treat write access to
+  the config source, Consul KV write rights included, as the trust boundary.
 
 ## Sources (backends)
 

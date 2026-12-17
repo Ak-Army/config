@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"io"
@@ -88,6 +89,18 @@ func (s *commandSuite) capture(std **os.File, fn func()) string {
 	return <-collected
 }
 
+// withStdin runs fn with os.Stdin reading input.
+func (s *commandSuite) withStdin(input string, fn func()) {
+	s.T().Helper()
+	r, w, err := os.Pipe()
+	s.Require().NoError(err)
+	_, err = w.WriteString(input)
+	s.Require().NoError(err)
+	s.Require().NoError(w.Close())
+
+	redirect(&os.Stdin, r, fn)
+}
+
 // redirect runs fn with *std pointing at w, then restores *std and closes w,
 // also when fn stops the test, so the reader of the pipe always ends.
 func redirect(std **os.File, w *os.File, fn func()) {
@@ -119,6 +132,17 @@ func (s *commandSuite) decryptWith(keyring, value string) string {
 	return plain
 }
 
+// encryptFileForTest runs the encrypt command on file and returns its new
+// content, keeping the summary line out of the test output.
+func (s *commandSuite) encryptFileForTest(ring, file string) string {
+	s.T().Helper()
+	c := &encrypt{Base: Base{Key: ring}, File: file}
+	s.captureStdout(func() {
+		s.Require().NoError(c.Run(context.Background()))
+	})
+	return s.readFile(file)
+}
+
 // requireNoTempFiles asserts that writeFileAtomic left no half-written file behind.
 func (s *commandSuite) requireNoTempFiles(dir string) {
 	s.T().Helper()
@@ -140,6 +164,15 @@ type BaseTestSuite struct {
 
 func TestBase(t *testing.T) {
 	suite.Run(t, new(BaseTestSuite))
+}
+
+// TestLineOfLineBreak: a line break belongs to the line it ends.
+func (s *BaseTestSuite) TestLineOfLineBreak() {
+	s.Equal(1, lineOf([]byte("a: 1\nb: 2\n"), 4))
+}
+
+func (s *BaseTestSuite) TestLineOfLaterLine() {
+	s.Equal(2, lineOf([]byte("a: 1\nb: 2\n"), 5))
 }
 
 func (s *BaseTestSuite) TestWriteFileAtomicReplacesContent() {

@@ -23,17 +23,26 @@ import (
 	"strings"
 )
 
-const (
-	prefix = "ENC("
-	suffix = ")"
-	// plainPrefix marks a value that is still plaintext and waiting to be
-	// encrypted by cmd/configcrypt (encrypt -file). It is a transient state: a
-	// marked value must never reach a running service, so DecryptValue rejects
-	// it instead of loading the marker as the value.
-	plainPrefix = "PLAIN("
-)
+// suffix closes both the ENC(...) envelope and the PLAIN(...) marker.
+const suffix = ")"
+
+// EncPrefix opens the ENC(<kid>:<base64>) envelope of an encrypted value.
+const EncPrefix = "ENC("
+
+// PlainPrefix opens the PLAIN(...) marker of a value that is still plaintext
+// and waiting to be encrypted by cmd/configcrypt (encrypt -file). It is a
+// transient state: a marked value must never reach a running service, so
+// DecryptValue rejects it instead of loading the marker as the value.
+const PlainPrefix = "PLAIN("
 
 var kidPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// ValidKeyID reports whether kid can name a key of a key ring: one or more
+// letters, digits, '.', '_' and '-'. New refuses an entry with any other key
+// id, so a tool that writes a key ring checks the kid with it before writing.
+func ValidKeyID(kid string) bool {
+	return kidPattern.MatchString(kid)
+}
 
 // Decrypter decrypts a raw ciphertext produced by a matching Encrypter.
 type Decrypter interface {
@@ -132,7 +141,7 @@ func (c *Crypto) parseEntry(line string) (string, []byte, error) {
 	if kid == "" {
 		return "", nil, errors.New("missing key id, expected '<kid>: <base64 key>'")
 	}
-	if !kidPattern.MatchString(kid) {
+	if !ValidKeyID(kid) {
 		return "", nil, fmt.Errorf("invalid key id '%s'", kid)
 	}
 	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(val))
@@ -144,19 +153,19 @@ func (c *Crypto) parseEntry(line string) (string, []byte, error) {
 
 // IsEncrypted reports whether s is wrapped in the ENC(...) envelope.
 func (c *Crypto) IsEncrypted(s string) bool {
-	return strings.HasPrefix(s, prefix) && strings.HasSuffix(s, suffix)
+	return strings.HasPrefix(s, EncPrefix) && strings.HasSuffix(s, suffix)
 }
 
 // IsPlainMarked reports whether s is a plaintext value marked for encryption
 // with the PLAIN(...) marker.
 func (c *Crypto) IsPlainMarked(s string) bool {
-	return strings.HasPrefix(s, plainPrefix) && strings.HasSuffix(s, suffix)
+	return strings.HasPrefix(s, PlainPrefix) && strings.HasSuffix(s, suffix)
 }
 
 // EncodeValue wraps a raw ciphertext into the ENC(<kid>:<base64>) envelope
 // using the active key id.
 func (c *Crypto) EncodeValue(ciphertext []byte) string {
-	return prefix + c.active + ":" + base64.StdEncoding.EncodeToString(ciphertext) + suffix
+	return EncPrefix + c.active + ":" + base64.StdEncoding.EncodeToString(ciphertext) + suffix
 }
 
 // DecodeValue strips the ENC(...) envelope and returns the key id and the
@@ -165,7 +174,7 @@ func (c *Crypto) DecodeValue(s string) (string, []byte, error) {
 	if !c.IsEncrypted(s) {
 		return "", nil, errors.New("value is not in ENC(...) format")
 	}
-	payload := s[len(prefix) : len(s)-len(suffix)]
+	payload := s[len(EncPrefix) : len(s)-len(suffix)]
 	idx := strings.Index(payload, ":")
 	if idx < 1 {
 		return "", nil, errors.New("missing key id, expected ENC(<kid>:<base64>) format")

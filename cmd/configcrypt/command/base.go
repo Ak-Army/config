@@ -1,8 +1,10 @@
 package command
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,8 +24,16 @@ const (
 	defaultKIDLayout = "20060102"
 )
 
+// errInvalidKID refuses a kid that crypto.ValidKeyID rejects: the keyring could not load it.
+var errInvalidKID = errors.New("a key id holds only letters, digits, '.', '_' and '-'")
+
 type Base struct {
 	Key string `flag:"key, required, key to the keyring file"`
+}
+
+// lineOf returns the 1-based number of the line of content that offset falls on.
+func lineOf(content []byte, offset int) int {
+	return bytes.Count(content[:offset], []byte("\n")) + 1
 }
 
 // keyParser turns the raw key material of a keyring entry into its AES-256-GCM cipher.

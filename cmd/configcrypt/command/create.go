@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 
 	"github.com/Ak-Army/cli"
+
+	"github.com/Ak-Army/config/crypto"
 )
 
 // keyringDirMode is the mode of the directories create makes for a keyring.
@@ -33,11 +35,14 @@ func (c *create) Synopsis() string {
 }
 
 func (c *create) Run(_ context.Context) error {
-	if err := os.MkdirAll(filepath.Dir(c.Key), keyringDirMode); err != nil {
-		return err
-	}
 	if c.KID == "" {
 		c.KID = defaultKID()
+	}
+	if !crypto.ValidKeyID(c.KID) {
+		return fmt.Errorf("kid %q is invalid, pass -kid: %w", c.KID, errInvalidKID)
+	}
+	if err := os.MkdirAll(filepath.Dir(c.Key), keyringDirMode); err != nil {
+		return err
 	}
 	entry, err := newKeyEntry(c.KID)
 	if err != nil {

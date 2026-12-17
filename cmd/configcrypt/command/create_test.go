@@ -106,6 +106,29 @@ func (s *CreateTestSuite) TestRunDefaultKID() {
 	s.True(strings.HasPrefix(s.readFile(path), c.KID+": "))
 }
 
+func (s *CreateTestSuite) TestRunInvalidKIDRefused() {
+	dir := filepath.Join(s.dir, "nested")
+	path := filepath.Join(dir, "config.keyring")
+	c := &create{Base: Base{Key: path}, KID: "#x"}
+
+	err := c.Run(context.Background())
+
+	s.Require().EqualError(err, `kid "#x" is invalid, pass -kid: a key id holds only letters, digits, '.', '_' and '-'`)
+	s.NoFileExists(path)
+	s.NoDirExists(dir)
+}
+
+func (s *CreateTestSuite) TestRunInvalidKIDKeepsExistingKeyring() {
+	path := s.writeKeyring("config.keyring", "v0")
+	original := s.readFile(path)
+	c := &create{Base: Base{Key: path}, KID: "bad kid", Force: true}
+
+	err := c.Run(context.Background())
+
+	s.Require().EqualError(err, `kid "bad kid" is invalid, pass -kid: a key id holds only letters, digits, '.', '_' and '-'`)
+	s.Equal(original, s.readFile(path))
+}
+
 func (s *CreateTestSuite) TestRunMkdirError() {
 	blocker := s.writeFile("blocker", "not a directory", 0o600)
 	c := &create{Base: Base{Key: filepath.Join(blocker, "config.keyring")}, KID: "v1"}
