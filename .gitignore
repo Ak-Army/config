@@ -3,6 +3,10 @@
 
 # Binaries for programs and plugins
 /build
+/example/example
+
+# Local Claude Code settings and instructions
+/.claude/
 
 # Test binary, build with `go test -c`
 *.test

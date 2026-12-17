@@ -104,7 +104,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%+v\n", conf)
+	shown := conf
+	shown.APIKey = mask(conf.APIKey)
+	fmt.Printf("%+v\n", shown)
 
 	// The same app-params block is loaded into whichever struct the app needs;
 	// the values already held by the target act as its defaults.
@@ -118,5 +120,13 @@ func main() {
 	if err := conf.Amd2Config.AppParams.Load(second); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("second app params: %+v\n", second)
+	shownSecond := *second
+	shownSecond.APIKey = mask(second.APIKey)
+	fmt.Printf("second app params: %+v\n", shownSecond)
+}
+
+// mask stands in for a decrypted secret when printing: its length shows that
+// decryption worked without revealing the value.
+func mask(secret string) string {
+	return fmt.Sprintf("<%d chars>", len(secret))
 }
