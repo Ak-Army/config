@@ -2,9 +2,11 @@ package consul
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/Ak-Army/xlog"
 	"github.com/hashicorp/consul/api"
@@ -17,11 +19,11 @@ import (
 	"github.com/Ak-Army/config/encoder/yaml"
 )
 
-const deliveryTimeout = time.Second
-
 type ConsulTestSuite struct {
 	suite.Suite
-	logged []map[string]any
+	logs   *logSink
+	agent  *fakeConsul
+	client *api.Client
 }
 
 func TestConsul(t *testing.T) {
@@ -29,30 +31,70 @@ func TestConsul(t *testing.T) {
 }
 
 func (s *ConsulTestSuite) SetupTest() {
-	s.logged = nil
+	s.logs = &logSink{}
+	s.agent = newFakeConsul()
+	client, err := api.NewClient(&api.Config{Address: s.agent.srv.URL})
+	s.Require().NoError(err)
+	s.client = client
+}
+
+func (s *ConsulTestSuite) TearDownTest() {
+	s.agent.close()
+}
+
+// logSink collects log entries. The watch-plan goroutine may log while the test
+// reads them, so it is locked; each test gets its own sink, so a late entry of
+// an earlier test's goroutine cannot reach the next test.
+type logSink struct {
+	mu      sync.Mutex
+	entries []map[string]any
+}
+
+func (l *logSink) write(fields map[string]any) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, fields)
+	return nil
+}
+
+func (l *logSink) all() []map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.entries)
 }
 
 func kvPair(key, value string, modifyIndex uint64) *api.KVPair {
 	return &api.KVPair{Key: key, Value: []byte(value), ModifyIndex: modifyIndex}
 }
 
-// newLoggedConsul returns a consul backend whose log entries land in s.logged.
+// newLoggedConsul returns a consul backend whose log entries land in s.logs.
 func (s *ConsulTestSuite) newLoggedConsul(opts ...Option) *consul {
 	logger := xlog.New(xlog.Config{
 		Level:          xlog.LevelDebug,
 		DisablePooling: true,
-		Output: xlog.OutputFunc(func(fields map[string]any) error {
-			s.logged = append(s.logged, fields)
-			return nil
-		}),
+		Output:         xlog.OutputFunc(s.logs.write),
 	})
 	ctx := xlog.NewContext(context.Background(), logger)
 	return New(append(opts, WithOption(backend.WithContext(ctx)))...).(*consul)
 }
 
+// newServedConsul returns a logged consul backend reading the fake agent below
+// the stripped "cfg/" prefix.
+func (s *ConsulTestSuite) newServedConsul(opts ...Option) *consul {
+	served := []Option{WithClient(s.client), WithPrefix("cfg/"), WithStripPrefix("cfg/")}
+	return s.newLoggedConsul(append(served, opts...)...)
+}
+
 func (s *ConsulTestSuite) mustRead(c *consul, kvs ...*api.KVPair) *backend.Content {
 	s.T().Helper()
 	content, err := c.read(kvs)
+	s.Require().NoError(err)
+	return content
+}
+
+func (s *ConsulTestSuite) mustReadServed(c *consul) *backend.Content {
+	s.T().Helper()
+	content, err := c.Read()
 	s.Require().NoError(err)
 	return content
 }
@@ -73,11 +115,112 @@ func (s *ConsulTestSuite) tableAt(content *backend.Content, key string) encoder.
 	return table
 }
 
+func (s *ConsulTestSuite) rawAt(data encoder.Data, key string) string {
+	s.T().Helper()
+	s.Require().Contains(data, key)
+	raw, ok := data[key].(json.RawMessage)
+	s.Require().True(ok, "leaf %q is %T, not json.RawMessage", key, data[key])
+	return string(raw)
+}
+
+// singleWarning asserts that exactly one entry was logged, as a warning, and
+// returns it.
+func (s *ConsulTestSuite) singleWarning() map[string]any {
+	s.T().Helper()
+	logged := s.logs.all()
+	s.Require().Len(logged, 1)
+	s.Require().Equal("warn", logged[0][xlog.KeyLevel])
+	return logged[0]
+}
+
 func (s *ConsulTestSuite) TestReadNilClient() {
 	_, err := New().Read()
-	if err == nil || !strings.Contains(err.Error(), "client not set") {
-		s.T().Fatalf("expected client-not-set error, got %v", err)
-	}
+	s.ErrorContains(err, "client not set")
+}
+
+func (s *ConsulTestSuite) TestReadServesKeysBelowPrefix() {
+	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
+	content := s.mustReadServed(s.newServedConsul())
+	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+}
+
+func (s *ConsulTestSuite) TestReadListError() {
+	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
+	s.agent.failWith(http.StatusInternalServerError)
+	_, err := s.newServedConsul().Read()
+	s.ErrorContains(err, "500")
+}
+
+// TestReadFailsAfterAllKeysDeleted pins the startup side of a deleted prefix:
+// Consul answers 404, which Read reports, while a running watcher delivers an
+// empty update instead (TestWatchDeliversEmptyContentAfterAllKeysDeleted).
+func (s *ConsulTestSuite) TestReadFailsAfterAllKeysDeleted() {
+	c := s.newServedConsul()
+	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
+	s.mustReadServed(c)
+	s.agent.set()
+	_, err := c.Read()
+	s.EqualError(err, "source not found: cfg/")
+}
+
+// TestReadHonoursCancelledContext: the List request is bound to the backend's
+// context, so an agent that never answers cannot block Read once the context
+// is done. The agent here would answer: without the binding Read succeeds.
+func (s *ConsulTestSuite) TestReadHonoursCancelledContext() {
+	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := New(WithClient(s.client), WithPrefix("cfg/"), WithOption(backend.WithContext(ctx))).Read()
+	s.ErrorIs(err, context.Canceled)
+}
+
+func (s *ConsulTestSuite) TestReadWithoutContext() {
+	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
+	c := s.newServedConsul()
+	c.opts.Context = nil
+	content := s.mustReadServed(c)
+	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+}
+
+func (s *ConsulTestSuite) TestReadDropsOnlyTheNaNKey() {
+	s.agent.set(kvPair("cfg/a", `1`, 1), kvPair("cfg/b", `.nan`, 2))
+	content := s.mustReadServed(s.newServedConsul(WithOption(backend.WithEncoder(yaml.New()))))
+	s.JSONEq(`1`, s.rawAt(content.Data, "a"))
+	s.NotContains(content.Data, "b")
+	s.Equal("cfg/b", s.singleWarning()["key"])
+}
+
+func (s *ConsulTestSuite) TestReadPicksUpFixedNaNKey() {
+	c := s.newServedConsul(WithOption(backend.WithEncoder(yaml.New())))
+	s.agent.set(kvPair("cfg/a", `1`, 1), kvPair("cfg/b", `.nan`, 2))
+	s.mustReadServed(c)
+	s.agent.set(kvPair("cfg/a", `1`, 1), kvPair("cfg/b", `2.5`, 3))
+	content := s.mustReadServed(c)
+	s.JSONEq(`2.5`, s.rawAt(content.Data, "b"))
+}
+
+// TestReadDropsYAMLKeysWithTheSameString: a value whose mapping keys 1 and 1.0
+// both become "1" is unusable like any undecodable value; the other keys load.
+func (s *ConsulTestSuite) TestReadDropsYAMLKeysWithTheSameString() {
+	s.agent.set(kvPair("cfg/a", `1`, 1), kvPair("cfg/m", `{1: a, 1.0: b}`, 2))
+	content := s.mustReadServed(s.newServedConsul(WithOption(backend.WithEncoder(yaml.New()))))
+	s.JSONEq(`1`, s.rawAt(content.Data, "a"))
+	s.NotContains(content.Data, "m")
+	s.Equal("cfg/m", s.singleWarning()["key"])
+}
+
+func (s *ConsulTestSuite) TestReadStringifiesYAMLNonStringKeys() {
+	s.agent.set(kvPair("cfg/m", `{1: a}`, 1))
+	content := s.mustReadServed(s.newServedConsul(WithOption(backend.WithEncoder(yaml.New()))))
+	s.JSONEq(`{"1":"a"}`, s.rawAt(content.Data, "m"))
+}
+
+func (s *ConsulTestSuite) TestReadDropsTOMLNaNKey() {
+	s.agent.set(kvPair("cfg/ok", `x = 1`, 1), kvPair("cfg/t", `x = nan`, 1))
+	content := s.mustReadServed(s.newServedConsul(WithOption(backend.WithEncoder(toml.New()))))
+	s.Contains(content.Data, "ok")
+	s.NotContains(content.Data, "t")
+	s.Equal("cfg/t", s.singleWarning()["key"])
 }
 
 func (s *ConsulTestSuite) TestReadKV() {
@@ -86,9 +229,7 @@ func (s *ConsulTestSuite) TestReadKV() {
 		{Key: "host", Value: []byte(`"localhost"`)},
 		{Key: "db/name", Value: []byte(`"cfg"`)},
 	})
-	if err != nil {
-		s.T().Fatal(err)
-	}
+	s.Require().NoError(err)
 	// Values must survive verbatim: a []byte stored into the map would be
 	// base64-encoded by the JSON encoder.
 	var host string
@@ -101,29 +242,25 @@ func (s *ConsulTestSuite) TestReadKV() {
 	s.Require().Equal("cfg", dbName)
 }
 
-// TestReadKVAllEncoders: each consul value is a document in the configured
-// encoder's own format (not JSON), so it is fed here in the native syntax of
-// each encoder and must resolve to the same tree.
-func (s *ConsulTestSuite) TestReadKVAllEncoders() {
-	cases := map[string]struct {
-		enc encoder.Encoder
-		kv  api.KVPairs
-	}{
-		// A nested-struct value expressed in each format's native table syntax.
-		"json": {jsonenc.New(), api.KVPairs{{Key: "db", Value: []byte(`{"name":"cfg"}`)}}},
-		"yaml": {yaml.New(), api.KVPairs{{Key: "db", Value: []byte("name: cfg")}}},
-		"toml": {toml.New(), api.KVPairs{{Key: "db", Value: []byte(`name = "cfg"`)}}},
-	}
-	for name, tc := range cases {
-		c := New(WithOption(backend.WithEncoder(tc.enc))).(*consul)
-		content, err := c.read(tc.kv)
-		s.Require().NoError(err, name)
-		dbData, err := content.Encoder.DecodeData(content.Data["db"])
-		s.Require().NoError(err, name)
-		var dbName string
-		s.Require().NoError(content.Encoder.Decode(dbData["name"], &dbName), name)
-		s.Require().Equal("cfg", dbName, name)
-	}
+// assertTableDocument: each consul value is a document in the configured
+// encoder's own format (not JSON), so a nested-struct value is fed in the
+// native table syntax of the encoder and must resolve to db.name = "cfg".
+func (s *ConsulTestSuite) assertTableDocument(enc encoder.Encoder, document string) {
+	s.T().Helper()
+	content := s.mustRead(New(WithOption(backend.WithEncoder(enc))).(*consul), kvPair("db", document, 1))
+	s.Equal("cfg", s.stringAt(s.tableAt(content, "db"), content.Encoder, "name"))
+}
+
+func (s *ConsulTestSuite) TestReadKVJSONTableDocument() {
+	s.assertTableDocument(jsonenc.New(), `{"name":"cfg"}`)
+}
+
+func (s *ConsulTestSuite) TestReadKVYAMLTableDocument() {
+	s.assertTableDocument(yaml.New(), "name: cfg")
+}
+
+func (s *ConsulTestSuite) TestReadKVTOMLTableDocument() {
+	s.assertTableDocument(toml.New(), `name = "cfg"`)
 }
 
 // TestReadKVValueDocumentMerge covers the "any node + merge" model: a value that
@@ -176,6 +313,27 @@ func (s *ConsulTestSuite) TestReadKVMergesValueTableWithPathTable() {
 	auth := s.tableAt(&backend.Content{Data: s.tableAt(content, "db"), Encoder: content.Encoder}, "auth")
 	s.Equal("u", s.stringAt(auth, content.Encoder, "user"))
 	s.Equal("p", s.stringAt(auth, content.Encoder, "pass"))
+}
+
+// TestReadKVMergesNestedTables: tables present on both sides of a merge are
+// merged recursively, not replaced.
+func (s *ConsulTestSuite) TestReadKVMergesNestedTables() {
+	content := s.mustRead(s.newLoggedConsul(),
+		kvPair("a", `{"b":{"c":{"y":2}}}`, 1),
+		kvPair("a/b", `{"c":{"x":1}}`, 1),
+	)
+	s.JSONEq(`{"b":{"c":{"x":1,"y":2}}}`, s.rawAt(content.Data, "a"))
+}
+
+// TestReadKVPathTableWinsScalarCollision: a scalar set both in a value table and
+// in a deeper path key's table takes the deeper key's value.
+func (s *ConsulTestSuite) TestReadKVPathTableWinsScalarCollision() {
+	content := s.mustRead(s.newLoggedConsul(),
+		kvPair("a", `{"b":{"c":1}}`, 1),
+		kvPair("a/b", `{"c":2}`, 1),
+	)
+	s.JSONEq(`{"b":{"c":2}}`, s.rawAt(content.Data, "a"))
+	s.Empty(s.logs.all())
 }
 
 func (s *ConsulTestSuite) TestWatcherDisabledByDefault() {
@@ -240,7 +398,7 @@ func (s *ConsulTestSuite) TestReadKVEmptyValueClearsKey() {
 	content := s.mustRead(c, kvPair("drain/c/s/e", ``, 2), kvPair("host", `"localhost"`, 1))
 	s.NotContains(content.Data, "drain")
 	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
-	s.Empty(s.logged)
+	s.Empty(s.logs.all())
 
 	content = s.mustRead(c, kvPair("drain/c/s/e", `{broken`, 3))
 	s.NotContains(content.Data, "drain")
@@ -251,45 +409,45 @@ func (s *ConsulTestSuite) TestReadKVSkipsEmptyValueSilently() {
 	content := s.mustRead(c, kvPair("init", ``, 1), kvPair("host", `"localhost"`, 1))
 	s.NotContains(content.Data, "init")
 	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
-	s.Empty(s.logged)
+	s.Empty(s.logs.all())
 }
 
 func (s *ConsulTestSuite) TestReadKVSkipsFolderKeySilently() {
 	c := s.newLoggedConsul()
 	content := s.mustRead(c, kvPair("db/", ``, 1), kvPair("db/name", `"cfg"`, 1))
 	s.Equal("cfg", s.stringAt(s.tableAt(content, "db"), content.Encoder, "name"))
-	s.Empty(s.logged)
+	s.Empty(s.logs.all())
 }
 
 func (s *ConsulTestSuite) TestReadKVReportsUnusableKey() {
 	s.mustRead(s.newLoggedConsul(), kvPair("cica", `miau`, 7))
-	s.Require().Len(s.logged, 1)
-	s.Equal("Unable to use Consul value", s.logged[0][xlog.KeyMessage])
-	s.Equal("cica", s.logged[0]["key"])
-	s.Equal(false, s.logged[0]["lastValidKept"])
-	s.Contains(s.logged[0], xlog.KeyError)
+	warning := s.singleWarning()
+	s.Equal("Unable to use Consul value", warning[xlog.KeyMessage])
+	s.Equal("cica", warning["key"])
+	s.Equal(uint64(7), warning["modifyIndex"])
+	s.Equal(false, warning["lastValidKept"])
+	s.Contains(warning, xlog.KeyError)
 }
 
 func (s *ConsulTestSuite) TestReadKVReportsLastValidKept() {
 	c := s.newLoggedConsul()
 	s.mustRead(c, kvPair("host", `"localhost"`, 1))
 	s.mustRead(c, kvPair("host", `"broken`, 2))
-	s.Require().Len(s.logged, 1)
-	s.Equal(true, s.logged[0]["lastValidKept"])
+	s.Equal(true, s.singleWarning()["lastValidKept"])
 }
 
 func (s *ConsulTestSuite) TestReadKVReportsUnusableKeyOncePerVersion() {
 	c := s.newLoggedConsul()
 	s.mustRead(c, kvPair("cica", `miau`, 7))
 	s.mustRead(c, kvPair("cica", `miau`, 7), kvPair("other", `1`, 8))
-	s.Len(s.logged, 1)
+	s.Len(s.logs.all(), 1)
 }
 
 func (s *ConsulTestSuite) TestReadKVReportsNewVersionOfUnusableKey() {
 	c := s.newLoggedConsul()
 	s.mustRead(c, kvPair("cica", `miau`, 7))
 	s.mustRead(c, kvPair("cica", `vau`, 8))
-	s.Len(s.logged, 2)
+	s.Len(s.logs.all(), 2)
 }
 
 // TestReadKVDeepNesting covers the subtree-marshal path (nested maps below the
@@ -315,45 +473,11 @@ func (s *ConsulTestSuite) TestReadKVDeepNesting() {
 	s.Require().Equal(42, value)
 }
 
-// TestHandleDropsWrongType: the watch handler must not deliver anything (and
-// must not panic) on data that is not a KV list; the drop is logged so a stale
-// config is diagnosable.
-func (s *ConsulTestSuite) TestHandleDropsWrongType() {
-	w, err := newWatcher(New(WithPrefix("cfg/")).(*consul))
-	s.Require().NoError(err)
-	ww := w.(*watcher)
-	done := make(chan struct{})
-	go func() {
-		ww.handle(1, "not a KVPairs")
-		close(done)
-	}()
-	select {
-	case c := <-ww.ch:
-		s.T().Fatalf("wrong-type data must not be delivered, got %+v", c)
-	case <-done:
-	}
-}
-
-// TestHandleDeliversDespiteUnusableKey: an update with one unusable key is still
-// delivered, so the other keys do not stay stale.
-func (s *ConsulTestSuite) TestHandleDeliversDespiteUnusableKey() {
-	w, err := newWatcher(s.newLoggedConsul(WithPrefix("cfg/")))
-	s.Require().NoError(err)
-	ww := w.(*watcher)
-	go ww.handle(1, api.KVPairs{kvPair("a", `"leaf"`, 1), kvPair("a/b", `"child"`, 1)})
-	select {
-	case content := <-ww.ch:
-		s.Equal("leaf", s.stringAt(content.Data, content.Encoder, "a"))
-	case <-time.After(deliveryTimeout):
-		s.Fail("an update with an unusable key must still be delivered")
-	}
-}
-
 // TestReadPathConflictSkipsLaterKey verifies a key that is both a leaf and a
 // prefix drops the later key (consul lists keys in lexicographic order)
 // instead of panicking on the type assertion.
 func (s *ConsulTestSuite) TestReadPathConflictSkipsLaterKey() {
 	content := s.mustRead(s.newLoggedConsul(), kvPair("a", `"leaf"`, 1), kvPair("a/b", `"child"`, 1))
 	s.Equal("leaf", s.stringAt(content.Data, content.Encoder, "a"))
-	s.Len(s.logged, 1)
+	s.Equal("a/b", s.singleWarning()["key"])
 }

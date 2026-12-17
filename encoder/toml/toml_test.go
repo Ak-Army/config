@@ -82,3 +82,31 @@ func (s *TomlTestSuite) TestDecodeValue() {
 	_, err = enc.DecodeValue([]byte(`localhost`))
 	s.Require().Error(err)
 }
+
+func (s *TomlTestSuite) TestDecodeValueAcceptsFiniteFloatsInArraysOfTables() {
+	v, err := New().DecodeValue([]byte("ratios = [0.5, 1.5]\n[[items]]\nw = 2.5"))
+	s.Require().NoError(err)
+	b, err := json.Marshal(v)
+	s.Require().NoError(err)
+	s.JSONEq(`{"ratios":[0.5,1.5],"items":[{"w":2.5}]}`, string(b))
+}
+
+func (s *TomlTestSuite) TestDecodeValueRejectsNaN() {
+	_, err := New().DecodeValue([]byte("x = nan"))
+	s.EqualError(err, `toml number at ".x" is NaN or infinite, JSON cannot represent it`)
+}
+
+func (s *TomlTestSuite) TestDecodeValueRejectsInfInTable() {
+	_, err := New().DecodeValue([]byte("[db]\nratio = inf"))
+	s.EqualError(err, `toml number at ".db.ratio" is NaN or infinite, JSON cannot represent it`)
+}
+
+func (s *TomlTestSuite) TestDecodeValueRejectsNaNInArray() {
+	_, err := New().DecodeValue([]byte("ratios = [0.5, -nan]"))
+	s.EqualError(err, `toml number at ".ratios[1]" is NaN or infinite, JSON cannot represent it`)
+}
+
+func (s *TomlTestSuite) TestDecodeValueRejectsInfInArrayOfTables() {
+	_, err := New().DecodeValue([]byte("[[items]]\nw = 1.0\n[[items]]\nw = -inf"))
+	s.EqualError(err, `toml number at ".items[1].w" is NaN or infinite, JSON cannot represent it`)
+}

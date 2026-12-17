@@ -1,6 +1,7 @@
 package consul
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -12,6 +13,10 @@ import (
 	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/encoder"
 )
+
+// readTimeout bounds Read: a Consul agent that accepts the connection but
+// never answers would otherwise block NewLoader forever.
+const readTimeout = 10 * time.Second
 
 type consul struct {
 	prefix      string
@@ -46,7 +51,13 @@ func (c *consul) Read() (*backend.Content, error) {
 	if c.client == nil {
 		return nil, fmt.Errorf("consul client not set, use consul.WithClient")
 	}
-	kv, _, err := c.client.KV().List(c.prefix, nil)
+	parent := c.opts.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, readTimeout)
+	defer cancel()
+	kv, _, err := c.client.KV().List(c.prefix, (&api.QueryOptions{}).WithContext(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +151,7 @@ func (c *consul) reportUnusable(kv *api.KVPair, kept bool, err error) {
 	if index, ok := c.reported[kv.Key]; ok && index == kv.ModifyIndex {
 		return
 	}
-	xlog.FromContext(c.opts.Context).Debug("Unable to use Consul value", xlog.F{
+	xlog.FromContext(c.opts.Context).Warn("Unable to use Consul value", xlog.F{
 		"key":           kv.Key,
 		"modifyIndex":   kv.ModifyIndex,
 		"lastValidKept": kept,

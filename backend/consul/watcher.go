@@ -1,6 +1,7 @@
 package consul
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/Ak-Army/xlog"
@@ -45,12 +46,13 @@ func (w *watcher) handle(idx uint64, data any) {
 	if !ok {
 		// A swallowed update means the app silently keeps stale config until
 		// the next KV change, so leave a trace.
-		w.logger.Warnf("consul watcher: unexpected data type %T, update dropped", data)
+		w.logger.Warn("Unable to use Consul watch update, update dropped", w.logFields(),
+			fmt.Errorf("unexpected data type %T", data))
 		return
 	}
 	cs, err := w.c.read(kvs)
 	if err != nil {
-		w.logger.Errorf("consul watcher: read failed, update dropped: %s", err)
+		w.logger.Error("Unable to read Consul watch update, update dropped", w.logFields(), err)
 		return
 	}
 	// The consumer may have stopped reading (context canceled); a bare send
@@ -65,10 +67,16 @@ func (w *watcher) Watch() <-chan *backend.Content {
 	go func() {
 		err := w.wp.RunWithClientAndHclog(w.c.client, hclog.New(&hclog.LoggerOptions{Name: "watch:", Output: w.logger}))
 		if err != nil {
-			w.logger.Errorf("consul watcher: watch failed: %s", err)
+			w.logger.Error("Unable to watch Consul prefix", w.logFields(), err)
 		}
 	}()
 	return w.ch
+}
+
+// logFields builds the fields per call: SetField on the context logger would
+// write into the application's shared logger, racing its other users.
+func (w *watcher) logFields() xlog.F {
+	return xlog.F{"prefix": w.c.prefix}
 }
 
 func (w *watcher) Stop() {

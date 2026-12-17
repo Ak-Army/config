@@ -351,15 +351,28 @@ Common backend options (via `WithOption`): `backend.WithName(...)` sets the
 name matched by `backend=`, `backend.WithEncoder(...)` picks the encoder,
 `backend.WithWatcher()` enables watching.
 
+### Consul prefix
+
+End the Consul prefix with `/` (`consul.WithPrefix("cfg/")`): Consul matches it
+as a plain string prefix, so `cfg` would also read the keys of `cfg2/`.
+`Read` gives up after 10 seconds, or as soon as the backend's context
+(`backend.WithContext`) is cancelled.
+
+If every key under the prefix is deleted, a running watcher delivers an update
+with no keys, while `Read` (at the next start) fails with `source not found`.
+
 ### Unusable Consul values
 
 The Consul source reads its prefix **key by key**: a value that does not decode
-in the source's encoder, or whose path clashes with another key (`a` and `a/b`),
+in the source's encoder (a YAML or TOML NaN or infinite number counts as such,
+JSON cannot represent it), or whose path clashes with another key (`a` and `a/b`),
 drops only that key, never the whole read or watch update. The key falls back
 to its **last usable value** seen by this process; a key that never had one is
 left out. A deleted key is forgotten, last usable value included, and so is a
 key with an empty value: clearing a key switches it off instead of reviving
-its last usable value.
+its last usable value. YAML mapping keys that are not strings (`1: a`) are
+usable: they become strings (`"1"`). A null key (`~: a`), or two keys of one
+mapping that become the same string (`1` and `1.0`), make the value unusable.
 
 Each unusable key is logged once per Consul `ModifyIndex` as a warning
 (`Unable to use Consul value`, fields `key`, `modifyIndex`, `lastValidKept`)
