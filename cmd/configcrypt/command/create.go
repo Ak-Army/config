@@ -2,15 +2,17 @@ package command
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/Ak-Army/cli"
 )
+
+// keyringDirMode is the mode of the directories create makes for a keyring.
+const keyringDirMode os.FileMode = 0o700
 
 func init() {
 	cli.RootCommand().AddCommand("create", &create{})
@@ -18,11 +20,12 @@ func init() {
 
 type create struct {
 	Base
-	KID string `flag:"kid, key Id"`
+	KID   string `flag:"kid, key Id"`
+	Force bool   `flag:"force, overwrite an existing keyring file"`
 }
 
 func (c *create) Help() string {
-	return `Usage: configcrypt create -key {path} [-kid {kid}]`
+	return `Usage: configcrypt create -key {path} [-kid {kid}] [-force]`
 }
 
 func (c *create) Synopsis() string {
@@ -30,19 +33,31 @@ func (c *create) Synopsis() string {
 }
 
 func (c *create) Run(_ context.Context) error {
-	if dir := filepath.Dir(c.Key); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	if c.KID == "" {
-		c.KID = "kid-" + time.Now().Format("20060102")
-	}
-	k := make([]byte, 32)
-	if _, err := rand.Read(k); err != nil {
+	if err := os.MkdirAll(filepath.Dir(c.Key), keyringDirMode); err != nil {
 		return err
 	}
+	if c.KID == "" {
+		c.KID = defaultKID()
+	}
+	entry, err := newKeyEntry(c.KID)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(c.Key, c.openFlags(), keyringMode)
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("keyring %s already exists, pass -force to overwrite it", c.Key)
+	}
+	if err != nil {
+		return err
+	}
+	return writeAndClose(f, entry, keyringMode)
+}
 
-	entry := fmt.Sprintf("%s: %s\n", c.KID, base64.StdEncoding.EncodeToString(k))
-	return os.WriteFile(c.Key, []byte(entry), 0o600)
+// openFlags opens the keyring for writing: a new file only, or with -force
+// an existing one truncated.
+func (c *create) openFlags() int {
+	if c.Force {
+		return os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	return os.O_WRONLY | os.O_CREATE | os.O_EXCL
 }

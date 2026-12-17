@@ -256,7 +256,9 @@ with `-key`:
 
 ```sh
 # create a keyring holding one fresh 32-byte key
-# (-kid defaults to kid-<YYYYMMDD>; the file is overwritten if it exists)
+# (-kid defaults to kid-<YYYYMMDD>; the keyring is written with mode 0600;
+# an existing keyring is kept and the command fails, unless -force overwrites
+# it and every key it holds)
 configcrypt create -key config.keyring -kid prod-2026-07
 
 # encrypt a value with the active key
@@ -320,9 +322,13 @@ re-encrypted:
    configcrypt update -key config.keyring -kid prod-2026-07
    ```
 
-   `update` **appends** the key, so move its line to the **top** of the file to
-   make it the active one, keeping the old entry below it (it is still needed to
-   decrypt the not yet re-encrypted values).
+   `update` **appends** the key (and says so on stderr), so move its line to the
+   **top** of the file to make it the active one, keeping the old entry below it
+   (it is still needed to decrypt the not yet re-encrypted values). A kid the
+   keyring already holds, or one it could not load, is refused and the keyring
+   stays untouched: pass another `-kid`. The keyring is replaced atomically and
+   keeps its permission bits, but the new file belongs to the user running
+   `update`: run it as the keyring's owner, or `chown` it back.
 2. Deploy the keyring — services now decrypt both old and new values.
 3. Re-encrypt each config with the active key; only `ENC(...)` values change,
    every other byte of the file stays untouched (works for JSON, YAML, TOML):

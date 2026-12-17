@@ -1,45 +1,86 @@
 package command
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
+	"time"
+
+	"github.com/Ak-Army/config/crypto"
+	"github.com/Ak-Army/config/crypto/aesgcm"
+)
+
+const (
+	// tempPattern names the temp files a command writes next to its target.
+	tempPattern = ".configcrypt-*"
+	// keyringMode is the mode of a keyring file the commands write.
+	keyringMode os.FileMode = 0o600
+	// defaultKIDPrefix and defaultKIDLayout build the default key id, kid-<YYYYMMDD>.
+	defaultKIDPrefix = "kid-"
+	defaultKIDLayout = "20060102"
 )
 
 type Base struct {
 	Key string `flag:"key, required, key to the keyring file"`
 }
 
-func (c *Base) writeFileAtomic(file string, out []byte) error {
-	info, err := os.Stat(file)
+// keyParser turns the raw key material of a keyring entry into its AES-256-GCM cipher.
+func keyParser(key []byte) (crypto.Decrypter, error) {
+	return aesgcm.New(key)
+}
+
+// defaultKID is the key id of a new key when -kid is not given.
+func defaultKID() string {
+	return defaultKIDPrefix + time.Now().Format(defaultKIDLayout)
+}
+
+// newKeyEntry generates a fresh random key and returns its keyring line.
+func newKeyEntry(kid string) ([]byte, error) {
+	key := make([]byte, aesgcm.KeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	return fmt.Appendf(nil, "%s: %s\n", kid, base64.StdEncoding.EncodeToString(key)), nil
+}
+
+// writeFileAtomic replaces the existing file at path with data and mode
+// through a temp file renamed over it, so a reader never sees a half-written
+// file. A symlink at path stays a link: the file it points to is replaced.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(file), ".configcrypt-*")
+	tmp, err := os.CreateTemp(filepath.Dir(target), tempPattern)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	fail := func(err error) error {
-		tmp.Close()
-		os.Remove(tmpName)
+	if err := writeAndClose(tmp, data, mode); err != nil {
+		_ = os.Remove(tmp.Name())
 		return err
 	}
-	if _, err := tmp.Write(out); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(info.Mode()); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, file); err != nil {
-		os.Remove(tmpName)
+	if err := os.Rename(tmp.Name(), target); err != nil {
+		_ = os.Remove(tmp.Name())
 		return err
 	}
 	return nil
+}
+
+// writeAndClose writes data to f, sets its mode, flushes it to disk and closes it.
+func writeAndClose(f *os.File, data []byte, mode os.FileMode) error {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

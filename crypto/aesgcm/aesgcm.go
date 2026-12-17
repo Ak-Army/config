@@ -9,16 +9,19 @@ import (
 	"fmt"
 )
 
+// KeySize is the length of an AES-256 key in bytes, the only length New accepts.
+const KeySize = 32
+
 // AESGCM implements crypto.Encrypter and crypto.Decrypter using AES-256-GCM.
 // The raw ciphertext layout is nonce || GCM ciphertext+tag.
 type AESGCM struct {
 	aead cipher.AEAD
 }
 
-// New creates an AESGCM from a raw 32-byte key.
+// New creates an AESGCM from a raw KeySize-byte key.
 func New(key []byte) (*AESGCM, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("AES-256-GCM requires a 32-byte key, got %d bytes", len(key))
+	if len(key) != KeySize {
+		return nil, fmt.Errorf("AES-256-GCM requires a %d-byte key, got %d bytes", KeySize, len(key))
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {

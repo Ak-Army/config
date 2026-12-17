@@ -9,7 +9,6 @@ import (
 	"github.com/Ak-Army/cli"
 
 	"github.com/Ak-Army/config/crypto"
-	"github.com/Ak-Army/config/crypto/aesgcm"
 )
 
 func init() {
@@ -32,9 +31,7 @@ func (c *decrypt) Synopsis() string {
 }
 
 func (c *decrypt) Run(_ context.Context) error {
-	cryp, err := crypto.New(c.Key, func(key []byte) (crypto.Decrypter, error) {
-		return aesgcm.New(key)
-	})
+	cryp, err := crypto.New(c.Key, keyParser)
 	if err != nil {
 		return err
 	}
@@ -75,7 +72,11 @@ func (c *decrypt) Run(_ context.Context) error {
 		return gerr
 	}
 	if c.Write {
-		return c.Base.writeFileAtomic(c.File, out)
+		info, err := os.Stat(c.File)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(c.File, out, info.Mode().Perm())
 	}
 	fmt.Println(string(out))
 	return nil

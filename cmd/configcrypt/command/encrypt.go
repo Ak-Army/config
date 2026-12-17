@@ -9,7 +9,6 @@ import (
 	"github.com/Ak-Army/cli"
 
 	"github.com/Ak-Army/config/crypto"
-	"github.com/Ak-Army/config/crypto/aesgcm"
 )
 
 func init() {
@@ -43,9 +42,7 @@ func (c *encrypt) Synopsis() string {
 }
 
 func (c *encrypt) Run(_ context.Context) error {
-	cryp, err := crypto.New(c.Key, func(key []byte) (crypto.Decrypter, error) {
-		return aesgcm.New(key)
-	})
+	cryp, err := crypto.New(c.Key, keyParser)
 	if err != nil {
 		return err
 	}
@@ -65,6 +62,10 @@ func (c *encrypt) Run(_ context.Context) error {
 // freshly built envelopes out of the re-key counters. The file is only written
 // when both passes succeed, so a failure never leaves it half converted.
 func (c *encrypt) encryptFile(cryp *crypto.Crypto) error {
+	info, err := os.Stat(c.File)
+	if err != nil {
+		return err
+	}
 	content, err := os.ReadFile(c.File)
 	if err != nil {
 		return err
@@ -77,7 +78,7 @@ func (c *encrypt) encryptFile(cryp *crypto.Crypto) error {
 	if err != nil {
 		return err
 	}
-	if err := c.Base.writeFileAtomic(c.File, out); err != nil {
+	if err := writeFileAtomic(c.File, out, info.Mode().Perm()); err != nil {
 		return err
 	}
 	fmt.Printf("encrypted %d, re-keyed %d, unchanged %d\n", encrypted, rekeyed, unchanged)

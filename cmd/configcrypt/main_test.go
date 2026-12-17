@@ -1,7 +1,9 @@
 package main
 
 import (
-	"os"
+	"bytes"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Ak-Army/cli"
@@ -9,9 +11,14 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+// The commands are global singletons whose current field values become the
+// flag defaults of the next run, so these tests cover only the exit codes and
+// the output streams; the flags are tested on fresh structs in the command
+// package.
 type MainTestSuite struct {
 	suite.Suite
-	origArgs []string
+	stdout bytes.Buffer
+	stderr bytes.Buffer
 }
 
 func TestMain(t *testing.T) {
@@ -19,28 +26,15 @@ func TestMain(t *testing.T) {
 }
 
 func (s *MainTestSuite) SetupTest() {
-	s.origArgs = os.Args
+	s.stdout.Reset()
+	s.stderr.Reset()
 }
 
 func (s *MainTestSuite) TearDownTest() {
-	os.Args = s.origArgs
 	xlog.SetLogger(xlog.NopLogger)
 }
 
-func (s *MainTestSuite) TestInitLoggerInfoLevel() {
-	os.Args = []string{"configcrypt"}
-	l := initLogger()
-	s.Require().NotNil(l)
-}
-
-func (s *MainTestSuite) TestInitLoggerVerboseLevel() {
-	os.Args = []string{"configcrypt", "-v"}
-	l := initLogger()
-	s.Require().NotNil(l)
-}
-
 func (s *MainTestSuite) TestInitLoggerSetsGlobalLogger() {
-	os.Args = []string{"configcrypt"}
 	l := initLogger()
 	s.Require().NotNil(l)
 	s.Same(l, xlog.GetLogger())
@@ -53,4 +47,32 @@ func (s *MainTestSuite) TestSubCommandsRegistered() {
 	s.Contains(subCommands, "update")
 	s.Contains(subCommands, "encrypt")
 	s.Contains(subCommands, "decrypt")
+}
+
+func (s *MainTestSuite) TestRunCommandErrorExitsOne() {
+	missing := filepath.Join(s.T().TempDir(), "missing.keyring")
+
+	code := run([]string{"configcrypt", "encrypt", "-key", missing, "-in", "x"}, &s.stdout, &s.stderr)
+
+	s.Equal(1, code)
+	s.Equal("open "+missing+": no such file or directory\n", s.stderr.String())
+	s.Empty(s.stdout.String())
+}
+
+func (s *MainTestSuite) TestRunUsageErrorExitsTwo() {
+	code := run([]string{"configcrypt", "bogus"}, &s.stdout, &s.stderr)
+
+	s.Equal(2, code)
+	s.True(strings.HasPrefix(s.stderr.String(), "unknown command \"bogus\"\n\n"))
+	s.Equal(1, strings.Count(s.stderr.String(), "unknown command"), "the usage error is printed once")
+	s.Empty(s.stdout.String())
+}
+
+func (s *MainTestSuite) TestRunWithoutArgsPrintsHelp() {
+	code := run([]string{"configcrypt"}, &s.stdout, &s.stderr)
+
+	s.Equal(0, code)
+	s.Contains(s.stdout.String(), "Commands:")
+	s.Contains(s.stdout.String(), "create")
+	s.Empty(s.stderr.String())
 }
