@@ -481,7 +481,7 @@ func (s *fieldSpec) parseChildren(typ reflect.Type, scope parseScope) error {
 	return nil
 }
 
-// decodesItself reports whether a value of struct type t decodes itself: *t
+// decodesItself reports whether a value of type t decodes itself: *t
 // implements json.Unmarshaler or encoding.TextUnmarshaler (the method set of
 // *t includes the value-receiver methods of t).
 func decodesItself(t reflect.Type) bool {
