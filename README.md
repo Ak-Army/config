@@ -123,8 +123,31 @@ zero value: `config.NewStore[Settings](&Settings{})`.
 
 Nested `struct`, `*struct`, and `[]struct` fields are resolved recursively;
 the key names the sub-document. A `*config.SubConfig` field keeps its
-sub-document undecoded, see [Sub-configs](#sub-configs). Fields with no tag are
-ignored.
+sub-document undecoded, see [Sub-configs](#sub-configs). Fields with an empty
+key are ignored: a field with no tag, and a tag with options only
+(`config:",required"`). The data under the empty key `""` is never loaded.
+
+A `struct` or `*struct` field whose type has no field with a key is a **leaf**,
+decoded as one value like a string or a number: e.g. `time.Time`, a type with
+its own `UnmarshalJSON`/`UnmarshalText`, or a struct made of untagged fields
+only (decoded by its Go field names as JSON). A type with keyed fields is
+resolved key by key. A type with both — keyed fields and an `UnmarshalJSON` or
+`UnmarshalText` method (on it or on a pointer to it, its own or promoted from
+an embedded field such as an untagged `time.Time`) — is a `Load` error, because
+decoding it as one value would silently ignore its keys and their `required`,
+`encrypted` and `backend=` options:
+
+```go
+type Settings struct {
+	Since time.Time `config:"since"` // {"since": "2026-12-17T10:30:00Z"}
+	Point Point     `config:"point"` // type Point struct{ X, Y int } — {"point": {"X": 1, "Y": 2}}
+}
+```
+
+A type that contains itself through tagged fields (`Next *Node` with a key in
+`Node`, or `[]Item` in `Item`) is not supported: `Load` returns an error and
+does not register the store. A type may contain itself through a
+`*config.SubConfig` field, which is loaded level by level on demand.
 
 > **Note:** the option order matters — the key must come first
 > (`"key,required"`, not `"required,key"`).
@@ -452,7 +475,8 @@ is cancelled.
 There are two error channels:
 
 - `Load` (and `NewLoader`/`AddSource`) return **structural** errors — a bad
-  target type, or a source that fails its initial read.
+  target type (not a pointer to struct, a recursive type, or a field type that
+  both decodes itself and has keys), or a source that fails its initial read.
 - **Per-field** errors (missing required keys, decode failures) are surfaced via
   `store.Config()`'s second return value, so a bad reload never replaces a good
   snapshot silently.

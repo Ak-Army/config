@@ -3,10 +3,13 @@ package config
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/backend/env"
 	"github.com/Ak-Army/config/backend/file"
+	"github.com/Ak-Army/config/backend/memory"
 	"github.com/Ak-Army/config/crypto"
 	"github.com/Ak-Army/config/crypto/aesgcm"
 	"github.com/Ak-Army/config/encoder/toml"
@@ -1371,6 +1375,262 @@ func (s *ConfigTestSuite) TestListElementPinIgnored() {
 	s.Len(cfg.Items, 1)
 	s.Equal("a", cfg.Items[0].Name)
 	s.Equal("fromFile", cfg.Items[0].Sec)
+}
+
+// upperName has no keyed field and decodes itself from a text value, so a
+// field of this type is a leaf decoded by UnmarshalText.
+type upperName struct {
+	Value string
+}
+
+func (u *upperName) UnmarshalText(text []byte) error {
+	u.Value = strings.ToUpper(string(text))
+	return nil
+}
+
+// pair has no keyed field and decodes itself from a "first:second" JSON
+// string, so a field of this type is a leaf decoded by UnmarshalJSON.
+type pair struct {
+	First  string
+	Second string
+}
+
+func (p *pair) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	p.First, p.Second, _ = strings.Cut(text, ":")
+	return nil
+}
+
+// TestLoadRecursivePointerType: a struct reaching itself through a tagged
+// *struct field is a Load error instead of a stack overflow, and the store is
+// not registered for reloads.
+func (s *ConfigTestSuite) TestLoadRecursivePointerType() {
+	type node struct {
+		Name string `config:"name"`
+		Next *node  `config:"next"`
+	}
+	loader := s.memoryLoader(`{"name":"a","next":{"name":"b"}}`)
+
+	err := Load(loader, NewStore[node](nil))
+
+	s.EqualError(err, "recursive type config.node at field Next is not supported")
+	s.Empty(loader.backendWatcher)
+	s.Empty(loader.structCache)
+}
+
+// TestLoadRecursiveListType: the same for a struct reaching itself through a
+// tagged []struct field.
+func (s *ConfigTestSuite) TestLoadRecursiveListType() {
+	type item struct {
+		Name     string `config:"name"`
+		Children []item `config:"children"`
+	}
+	type test struct {
+		Items []item `config:"items"`
+	}
+	loader := s.memoryLoader(`{"items":[{"name":"a","children":[{"name":"b"}]}]}`)
+
+	err := Load(loader, NewStore[test](nil))
+
+	s.EqualError(err, "recursive type config.item at field Children is not supported")
+	s.Empty(loader.backendWatcher)
+}
+
+// TestLoadSiblingsShareType: a type used by two sibling fields is not on the
+// recursion path of the other, so it is no recursive type.
+func (s *ConfigTestSuite) TestLoadSiblingsShareType() {
+	type endpoint struct {
+		Host string `config:"host"`
+	}
+	type test struct {
+		Primary endpoint  `config:"primary"`
+		Backup  *endpoint `config:"backup"`
+	}
+	loader := s.memoryLoader(`{"primary":{"host":"a"},"backup":{"host":"b"}}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(test{Primary: endpoint{Host: "a"}, Backup: &endpoint{Host: "b"}}, cfg)
+}
+
+// TestLoadRecursionThroughSubConfig: a SubConfig field does not descend, so a
+// type may contain itself through one and every level is loaded on demand.
+func (s *ConfigTestSuite) TestLoadRecursionThroughSubConfig() {
+	type tree struct {
+		Name  string     `config:"name"`
+		Child *SubConfig `config:"child"`
+	}
+	loader := s.memoryLoader(`{"name":"root","child":{"name":"leaf"}}`)
+	cfg := loadConfig(s, loader, NewStore[tree](nil))
+
+	child := &tree{}
+	s.Require().NoError(cfg.Child.Load(child))
+
+	s.Equal("root", cfg.Name)
+	s.Equal(&tree{Name: "leaf"}, child)
+}
+
+// TestLoadUntaggedFieldIgnored: a field without a tag is never loaded, even
+// when the source holds data under the empty key.
+func (s *ConfigTestSuite) TestLoadUntaggedFieldIgnored() {
+	type test struct {
+		Name     string `config:"name"`
+		Untagged string
+	}
+	loader := s.memoryLoader(`{"name":"n","":"from-empty-key"}`)
+	store := NewStore[test](snapshotHandler[test]{def: func() *test {
+		return &test{Untagged: "default"}
+	}})
+
+	cfg := loadConfig(s, loader, store)
+
+	s.Equal(test{Name: "n", Untagged: "default"}, cfg)
+}
+
+// TestLoadEmptyKeyIgnored: a tag with options but no key names no data, so the
+// field is skipped and its `required` option does not fail the load.
+func (s *ConfigTestSuite) TestLoadEmptyKeyIgnored() {
+	type test struct {
+		Name  string `config:"name"`
+		Token string `config:",required"`
+	}
+	loader := s.memoryLoader(`{"name":"n","":"from-empty-key"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(test{Name: "n"}, cfg)
+}
+
+// TestLoadTimeField: time.Time has no keyed field, so a time.Time field decodes
+// as one value.
+func (s *ConfigTestSuite) TestLoadTimeField() {
+	type test struct {
+		When time.Time `config:"when"`
+	}
+	loader := s.memoryLoader(`{"when":"2026-12-17T10:30:00Z"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(time.Date(2026, time.December, 17, 10, 30, 0, 0, time.UTC), cfg.When)
+}
+
+// TestLoadTimePointerField: the same for a *time.Time field.
+func (s *ConfigTestSuite) TestLoadTimePointerField() {
+	type test struct {
+		When *time.Time `config:"when"`
+	}
+	loader := s.memoryLoader(`{"when":"2026-12-17T10:30:00Z"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Require().NotNil(cfg.When)
+	s.Equal(time.Date(2026, time.December, 17, 10, 30, 0, 0, time.UTC), *cfg.When)
+}
+
+// TestLoadKeylessStructAsLeaf: a tagged struct made only of untagged fields
+// has no keyed field, so it decodes as one JSON value, by Go field names.
+func (s *ConfigTestSuite) TestLoadKeylessStructAsLeaf() {
+	type point struct {
+		X int
+		Y int
+	}
+	type test struct {
+		Origin point `config:"origin"`
+	}
+	loader := s.memoryLoader(`{"origin":{"X":1,"Y":2}}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(point{X: 1, Y: 2}, cfg.Origin)
+}
+
+// TestLoadFlattenedKeylessStructAsLeaf: a struct whose only field flattens a
+// keyless struct binds no keyed field either, so it is parsed as a leaf too.
+func (s *ConfigTestSuite) TestLoadFlattenedKeylessStructAsLeaf() {
+	type point struct {
+		X int
+	}
+	type wrapper struct {
+		Point point `config:"-"`
+	}
+	type test struct {
+		Wrapper wrapper `config:"wrapper"`
+	}
+	loader := s.memoryLoader(`{"wrapper":{"Point":{"X":1}}}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(wrapper{Point: point{X: 1}}, cfg.Wrapper)
+	s.Equal(handleScalar, loader.structCache[specKey{t: reflect.TypeFor[test]()}][0].handling)
+}
+
+// TestLoadTextUnmarshalerStructAsLeaf: a keyless struct that decodes itself
+// from text is a leaf, decoded by its UnmarshalText.
+func (s *ConfigTestSuite) TestLoadTextUnmarshalerStructAsLeaf() {
+	type test struct {
+		Level upperName `config:"level"`
+	}
+	loader := s.memoryLoader(`{"level":"debug"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(upperName{Value: "DEBUG"}, cfg.Level)
+}
+
+// TestLoadJSONUnmarshalerStructAsLeaf: a *struct whose keyless type decodes
+// itself from JSON is a leaf, decoded by its UnmarshalJSON.
+func (s *ConfigTestSuite) TestLoadJSONUnmarshalerStructAsLeaf() {
+	type test struct {
+		Pair *pair `config:"pair"`
+	}
+	loader := s.memoryLoader(`{"pair":"a:b"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(&pair{First: "a", Second: "b"}, cfg.Pair)
+}
+
+// TestLoadSelfDecodingStructWithKeys: a struct that decodes itself (here by
+// the methods promoted from an untagged embedded time.Time) and has a keyed
+// field would have its keys silently ignored, so Load rejects it and does not
+// register the store.
+func (s *ConfigTestSuite) TestLoadSelfDecodingStructWithKeys() {
+	type stamped struct {
+		time.Time
+		Name string `config:"name"`
+	}
+	type test struct {
+		Stamp stamped `config:"stamp"`
+	}
+	loader := s.memoryLoader(`{"stamp":{"name":"a"}}`)
+
+	err := Load(loader, NewStore[test](nil))
+
+	s.EqualError(err, "type config.stamped at field Stamp decodes itself (UnmarshalJSON or UnmarshalText) "+
+		"and has config keys; drop one of them")
+	s.Empty(loader.backendWatcher)
+	s.Empty(loader.structCache)
+}
+
+// memoryLoader returns a loader whose only source is the JSON document doc.
+func (s *ConfigTestSuite) memoryLoader(doc string) *Loader {
+	s.T().Helper()
+	loader, err := NewLoader(s.ctx, memory.New(memory.WithDocument([]byte(doc))))
+	s.Require().NoError(err)
+	return loader
+}
+
+// loadConfig loads store from loader and returns the snapshot, failing the
+// test on a load error.
+func loadConfig[T any](s *ConfigTestSuite, loader *Loader, store *Store[T]) T {
+	s.T().Helper()
+	s.Require().NoError(Load(loader, store))
+	cfg, err := store.Config()
+	s.Require().NoError(err)
+	return cfg
 }
 
 func (s *ConfigTestSuite) createFileForTest(data []byte) *os.File {

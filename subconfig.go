@@ -9,7 +9,7 @@ import (
 	"github.com/Ak-Army/config/encoder"
 )
 
-// subConfigType is matched by parseType to recognise a deferred sub-document
+// subConfigType is matched by the parser to recognise a deferred sub-document
 // field, whether it is declared as a SubConfig or a *SubConfig.
 var subConfigType = reflect.TypeFor[SubConfig]()
 
@@ -65,7 +65,9 @@ type subDoc struct {
 //
 // Errors are returned per load: missing required keys, decode failures and
 // values that cannot be decrypted are collected the same way they are for the
-// enclosing snapshot.
+// enclosing snapshot. A target type the loader cannot describe (a recursive
+// one, or one with a field type that both decodes itself and has config keys)
+// is an error too.
 func (s *SubConfig) Load(target any) error {
 	ref := reflect.ValueOf(target)
 	if !ref.IsValid() || ref.Kind() != reflect.Pointer || ref.IsNil() || ref.Elem().Kind() != reflect.Struct {
@@ -80,8 +82,11 @@ func (s *SubConfig) Load(target any) error {
 	defer s.loader.mu.Unlock()
 
 	elem := ref.Elem()
-	fields := bind(s.loader.specsFor(elem.Type(), s.pin, s.locked), elem)
-	return s.loader.resolveWith(fields, s.candidates())
+	specs, err := s.loader.specsFor(elem.Type(), parseScope{sources: s.pin, locked: s.locked})
+	if err != nil {
+		return err
+	}
+	return s.loader.resolveWith(bind(specs, elem), s.candidates())
 }
 
 // candidates turns the captured sub-documents into the candidate list the

@@ -2,6 +2,8 @@ package config
 
 import (
 	"context"
+	"encoding"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -56,6 +58,20 @@ type fieldSpec struct {
 	handling handling
 	subSpecs []*fieldSpec
 }
+
+const (
+	// tagName is the struct tag the loader reads.
+	tagName = "config"
+	// flattenTag promotes the children of a struct field to the parent level.
+	flattenTag = "-"
+)
+
+// The interfaces that make a struct decode itself from one value. A struct
+// field type with config keys must not implement them (see parseNested).
+var (
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
 
 // handling describes how a field is bound and resolved.
 type handling int
@@ -139,10 +155,12 @@ func (l *Loader) AddSource(sources ...backend.Backend) error {
 // store and stores the populated result. The store is also registered for
 // watcher-triggered reloads.
 //
-// Load returns only structural errors (a store whose snapshot is not a pointer
-// to struct). Per-load errors (missing required keys, decode failures) are
-// delivered to the store and surfaced via Store.Config, so a bad reload never
-// silently replaces a good snapshot.
+// Load returns only structural errors: a store whose snapshot is not a pointer
+// to struct, or a snapshot type the loader cannot describe (a recursive one, or
+// one with a field type that both decodes itself and has config keys). The
+// store is then not registered. Per-load errors (missing required keys,
+// decode failures) are delivered to the store and surfaced via Store.Config, so
+// a bad reload never silently replaces a good snapshot.
 func Load[T any](l *Loader, s *Store[T]) error {
 	to := s.newSnapshot()
 	ref := reflect.ValueOf(to)
@@ -152,6 +170,11 @@ func Load[T any](l *Loader, s *Store[T]) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Parse before registering, so a rejected type never stays registered for
+	// reloads. The parse is cached, so loadInto below reuses it.
+	if _, err := l.specsFor(ref.Elem().Type(), parseScope{}); err != nil {
+		return err
+	}
 	registered := slices.Contains(l.backendWatcher, loadable(s))
 	if !registered {
 		l.backendWatcher = append(l.backendWatcher, s)
@@ -169,23 +192,31 @@ func (l *Loader) load(c loadable) {
 // It must be called with l.mu held.
 func (l *Loader) loadInto(c loadable, to any) {
 	ref := reflect.ValueOf(to).Elem()
-	fields := bind(l.specsFor(ref.Type(), nil, false), ref)
-	err := l.resolve(fields)
-	c.setSnapshot(to, err)
+	specs, err := l.specsFor(ref.Type(), parseScope{})
+	if err != nil {
+		c.setSnapshot(to, err)
+		return
+	}
+	c.setSnapshot(to, l.resolve(bind(specs, ref)))
 }
 
 // specsFor returns the cached field description for t parsed under the given
-// restrictions, parsing it on the first use. A snapshot type is parsed with no
-// restriction (nil sources, unlocked); a SubConfig target inherits both from the
-// field the sub-document was captured from. It must be called with l.mu held.
-func (l *Loader) specsFor(t reflect.Type, sources []string, locked bool) []*fieldSpec {
-	key := specKey{t: t, pin: strings.Join(sources, ","), locked: locked}
+// scope, parsing it on the first use. A snapshot type is parsed with the empty
+// scope (no pin, unlocked); a SubConfig target inherits both from the field the
+// sub-document was captured from. A type that cannot be parsed is not cached.
+// It must be called with l.mu held.
+func (l *Loader) specsFor(t reflect.Type, scope parseScope) ([]*fieldSpec, error) {
+	key := specKey{t: t, pin: strings.Join(scope.sources, ","), locked: scope.locked}
 	if specs, ok := l.structCache[key]; ok {
-		return specs
+		return specs, nil
 	}
-	specs := parseType(t, sources, locked)
+	scope.visiting = make(map[reflect.Type]bool)
+	specs, err := parseType(t, scope)
+	if err != nil {
+		return nil, err
+	}
 	l.structCache[key] = specs
-	return specs
+	return specs, nil
 }
 
 func (l *Loader) syncSource(s backend.Backend) error {
@@ -229,16 +260,15 @@ func (l *Loader) watch(s backend.Backend) error {
 	return nil
 }
 
-// parseType derives the instance-independent field description for a struct
-// type. The result depends only on the type (field names, tags, kinds), so it
-// is cached and reused across loads; bind turns it into value-bound fields.
+// parseScope is what the enclosing fields impose on the fields parsed below
+// them. It is passed down the recursion by value.
 //
 // sources is the effective `backend=` restriction imposed by an enclosing
-// pinned struct/list, threaded down the recursion and folded into every spec:
-// parseTagSpec only applies a field's own pin when sources is still empty. This
-// guarantees the invariant "a subfield cannot override an ancestor's pin" at
-// spec-assembly time — each spec.sources already holds its final, effective
-// backends, so resolve/bind never have to reconcile ancestor pins again.
+// pinned struct/list, folded into every spec: parseTagSpec only applies a
+// field's own pin when sources is still empty. This guarantees the invariant
+// "a subfield cannot override an ancestor's pin" at spec-assembly time — each
+// spec.sources already holds its final, effective backends, so resolve/bind
+// never have to reconcile ancestor pins again.
 //
 // locked marks the element subtree of a []struct. A list is taken whole from
 // one backend chosen at runtime (its elements cannot be merged across
@@ -246,94 +276,198 @@ func (l *Loader) watch(s backend.Backend) error {
 // data only exists in the list's backend. parseTagSpec therefore drops own pins
 // while locked, leaving sources empty so the field reads from the single
 // list-supplied candidate instead of resolving to zero.
-func parseType(t reflect.Type, sources []string, locked bool) []*fieldSpec {
+//
+// visiting holds the struct types on the current recursion path, not every
+// type seen, so two sibling fields may share a type. Descending into a type on
+// the path again would never end, so parseChildren rejects it. A SubConfig
+// field does not descend, so a type may contain itself through one.
+type parseScope struct {
+	sources  []string
+	locked   bool
+	visiting map[reflect.Type]bool
+}
+
+// below returns the scope of the fields nested under spec: they inherit its
+// effective sources.
+func (sc parseScope) below(spec *fieldSpec) parseScope {
+	sc.sources = spec.sources
+	return sc
+}
+
+// parseType derives the instance-independent field description for a struct
+// type. The result depends only on the type (field names, tags, kinds), so it
+// is cached and reused across loads; bind turns it into value-bound fields.
+func parseType(t reflect.Type, scope parseScope) ([]*fieldSpec, error) {
+	scope.visiting[t] = true
+	defer delete(scope.visiting, t)
 	var list []*fieldSpec
-	for i := 0; i < t.NumField(); i++ {
+	for i := range t.NumField() {
 		structField := t.Field(i)
-		if structField.PkgPath != "" {
+		if skipField(structField) {
 			continue
 		}
-		tag := structField.Tag.Get("config")
-		typ := structField.Type
-		spec := &fieldSpec{
-			index:   i,
-			name:    structField.Name,
-			key:     tag,
-			sources: sources,
+		spec := &fieldSpec{index: i, name: structField.Name, sources: scope.sources}
+		if err := spec.parseField(structField, scope); err != nil {
+			return nil, err
 		}
-		switch typ.Kind() {
-		case reflect.Struct:
-			if typ == subConfigType {
-				if tag == "-" {
-					continue
-				}
-				spec.markSubConfig(tag, locked)
-				list = append(list, spec)
-				continue
-			}
-			if tag == "-" {
-				spec.handling = handleFlattenStruct
-				spec.subSpecs = parseType(typ, spec.sources, locked)
-			} else {
-				spec.handling = handleStruct
-				spec.parseTagSpec(tag, locked)
-				spec.subSpecs = parseType(typ, spec.sources, locked)
-			}
-			list = append(list, spec)
-		case reflect.Slice:
-			if typ.Elem().Kind() == reflect.Struct {
-				if tag == "-" {
-					continue
-				}
-				spec.handling = handleListStruct
-				spec.isList = true
-				spec.parseTagSpec(tag, locked)
-				// The element subtree is locked: it is atomic to the backend
-				// that supplies the list at runtime, so own pins are dropped.
-				spec.subSpecs = parseType(typ.Elem(), spec.sources, true)
-				list = append(list, spec)
-				continue
-			}
-			if tag == "-" {
-				continue
-			}
-			spec.parseTagSpec(tag, locked)
-			list = append(list, spec)
-		case reflect.Pointer:
-			if typ.Elem() == subConfigType {
-				if tag == "-" {
-					continue
-				}
-				spec.markSubConfig(tag, locked)
-				list = append(list, spec)
-				continue
-			}
-			if typ.Elem().Kind() == reflect.Struct {
-				if tag == "-" {
-					spec.handling = handleFlattenPtr
-					spec.subSpecs = parseType(typ.Elem(), spec.sources, locked)
-				} else {
-					spec.handling = handlePtrStruct
-					spec.parseTagSpec(tag, locked)
-					spec.subSpecs = parseType(typ.Elem(), spec.sources, locked)
-				}
-				list = append(list, spec)
-				continue
-			}
-			if tag == "-" {
-				continue
-			}
-			spec.parseTagSpec(tag, locked)
-			list = append(list, spec)
-		default:
-			if tag == "-" {
-				continue
-			}
-			spec.parseTagSpec(tag, locked)
-			list = append(list, spec)
+		list = append(list, spec)
+	}
+	return list, nil
+}
+
+// skipField reports whether the loader leaves a struct field alone: an
+// unexported field, a field with an empty key (untagged, or a tag such as
+// `config:",required"`) and a `-` field with no struct to flatten.
+func skipField(sf reflect.StructField) bool {
+	if !sf.IsExported() {
+		return true
+	}
+	tag := sf.Tag.Get(tagName)
+	if tag == flattenTag {
+		return !canFlatten(sf.Type)
+	}
+	key, _, _ := strings.Cut(tag, ",")
+	return key == ""
+}
+
+// canFlatten reports whether a `-` field of type t has children to promote to
+// the parent level: t is a struct or *struct other than a SubConfig.
+func canFlatten(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct && t != subConfigType
+}
+
+// parseField fills in how the field is handled, by its tag and kind: a `-`
+// flatten, a struct, a list, a pointer or, by default, a leaf (handleScalar).
+func (s *fieldSpec) parseField(sf reflect.StructField, scope parseScope) error {
+	tag := sf.Tag.Get(tagName)
+	if tag == flattenTag {
+		return s.parseFlatten(sf.Type, scope)
+	}
+	s.parseTagSpec(tag, scope)
+	switch sf.Type.Kind() {
+	case reflect.Struct:
+		return s.parseStruct(sf.Type, scope)
+	case reflect.Slice:
+		return s.parseList(sf.Type, scope)
+	case reflect.Pointer:
+		return s.parsePointer(sf.Type, scope)
+	}
+	return nil
+}
+
+// parseFlatten handles a `-` struct or *struct field (skipField drops every
+// other `-` field): its children are promoted to the parent level, parsed
+// under the parent's scope.
+func (s *fieldSpec) parseFlatten(typ reflect.Type, scope parseScope) error {
+	s.handling = handleFlattenStruct
+	if typ.Kind() == reflect.Pointer {
+		s.handling = handleFlattenPtr
+		typ = typ.Elem()
+	}
+	return s.parseChildren(typ, scope)
+}
+
+// parseStruct handles a struct field: a SubConfig or a nested struct.
+func (s *fieldSpec) parseStruct(typ reflect.Type, scope parseScope) error {
+	if typ == subConfigType {
+		s.markSubConfig(scope)
+		return nil
+	}
+	return s.parseNested(typ, handleStruct, scope)
+}
+
+// parsePointer handles a pointer field: a *SubConfig, a nested *struct, or a
+// leaf for any other element type.
+func (s *fieldSpec) parsePointer(typ reflect.Type, scope parseScope) error {
+	elem := typ.Elem()
+	switch {
+	case elem == subConfigType:
+		s.markSubConfig(scope)
+	case elem.Kind() == reflect.Struct:
+		return s.parseNested(elem, handlePtrStruct, scope)
+	}
+	return nil
+}
+
+// parseList handles a slice field. A []struct gets a locked element subtree:
+// it is atomic to the backend that supplies the list at runtime, so own pins
+// are dropped there. Any other slice is a leaf.
+func (s *fieldSpec) parseList(typ reflect.Type, scope parseScope) error {
+	if typ.Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	s.handling = handleListStruct
+	s.isList = true
+	elemScope := scope.below(s)
+	elemScope.locked = true
+	return s.parseChildren(typ.Elem(), elemScope)
+}
+
+// parseNested makes a nested struct (or *struct) field with keyed fields
+// resolve key by key with the given handling. A type with no keyed field (e.g.
+// time.Time, or one with its own UnmarshalJSON) is a leaf, decoded as one value
+// like any other leaf. A type that decodes itself (json.Unmarshaler or
+// encoding.TextUnmarshaler, its own method or one promoted from an embedded
+// field) and has keyed fields is rejected: decoding it as one value would
+// silently ignore its keys and their options.
+func (s *fieldSpec) parseNested(typ reflect.Type, nested handling, scope parseScope) error {
+	if err := s.parseChildren(typ, scope.below(s)); err != nil {
+		return err
+	}
+	keyed := hasKeyedField(s.subSpecs)
+	switch {
+	case keyed && decodesItself(typ):
+		return fmt.Errorf("type %s at field %s decodes itself (UnmarshalJSON or UnmarshalText) and has config keys; "+
+			"drop one of them", typ, s.name)
+	case keyed:
+		s.handling = nested
+	default:
+		s.subSpecs = nil
+	}
+	return nil
+}
+
+// parseChildren parses the struct type the field descends into. A type
+// already on the current recursion path would recurse forever, at parse time
+// and at every load, so it is rejected.
+func (s *fieldSpec) parseChildren(typ reflect.Type, scope parseScope) error {
+	if scope.visiting[typ] {
+		return fmt.Errorf("recursive type %s at field %s is not supported", typ, s.name)
+	}
+	specs, err := parseType(typ, scope)
+	if err != nil {
+		return err
+	}
+	s.subSpecs = specs
+	return nil
+}
+
+// decodesItself reports whether a value of struct type t decodes itself: *t
+// implements json.Unmarshaler or encoding.TextUnmarshaler (the method set of
+// *t includes the value-receiver methods of t).
+func decodesItself(t reflect.Type) bool {
+	ptr := reflect.PointerTo(t)
+	return ptr.Implements(jsonUnmarshalerType) || ptr.Implements(textUnmarshalerType)
+}
+
+// hasKeyedField reports whether specs bind at least one keyed field, looking
+// through `-` flattened structs, whose children bind at the same level.
+func hasKeyedField(specs []*fieldSpec) bool {
+	for _, spec := range specs {
+		if !spec.isFlatten() || hasKeyedField(spec.subSpecs) {
+			return true
 		}
 	}
-	return list
+	return false
+}
+
+// isFlatten reports whether the spec is a `-` struct whose children are
+// promoted to the parent level.
+func (s *fieldSpec) isFlatten() bool {
+	return s.handling == handleFlattenStruct || s.handling == handleFlattenPtr
 }
 
 // bind turns cached field specs into value-bound fields for the given struct
@@ -348,7 +482,7 @@ func parseType(t reflect.Type, sources []string, locked bool) []*fieldSpec {
 func bind(specs []*fieldSpec, ref reflect.Value) []*field {
 	direct := 0
 	for _, spec := range specs {
-		if spec.handling != handleFlattenStruct && spec.handling != handleFlattenPtr {
+		if !spec.isFlatten() {
 			direct++
 		}
 	}
@@ -413,33 +547,30 @@ func bind(specs []*fieldSpec, ref reflect.Value) []*field {
 // markSubConfig turns the spec into a deferred sub-document field. The parser
 // stops here: a SubConfig holds a whole document whose shape is only known when
 // the application loads it into a target, so there are no subSpecs to derive.
-func (s *fieldSpec) markSubConfig(tag string, locked bool) {
+func (s *fieldSpec) markSubConfig(scope parseScope) {
 	s.handling = handleSubConfig
-	s.parseTagSpec(tag, locked)
-	s.locked = locked
+	s.locked = scope.locked
 }
 
-func (s *fieldSpec) parseTagSpec(tag string, locked bool) {
+// parseTagSpec reads the key and the options of the field's `config` tag.
+func (s *fieldSpec) parseTagSpec(tag string, scope parseScope) {
 	isEmpty := len(s.sources) == 0
-	if before, after, ok := strings.Cut(tag, ","); ok {
-		s.key = before
-		opts := strings.SplitSeq(after, ",")
-
-		for opt := range opts {
-			if opt == "required" {
-				s.required = true
-			}
-			if opt == "encrypted" {
-				s.encrypted = true
-			}
-			if strings.HasPrefix(opt, "backend=") {
-				// A field's own pin applies only when no ancestor pin is in
-				// effect (isEmpty) and the field is not inside a []struct
-				// element (locked), where the element is atomic to the list's
-				// backend and an own pin could never find data.
-				if isEmpty && !locked {
-					s.sources = append(s.sources, opt[len("backend="):])
-				}
+	key, opts, _ := strings.Cut(tag, ",")
+	s.key = key
+	for opt := range strings.SplitSeq(opts, ",") {
+		if opt == "required" {
+			s.required = true
+		}
+		if opt == "encrypted" {
+			s.encrypted = true
+		}
+		if strings.HasPrefix(opt, "backend=") {
+			// A field's own pin applies only when no ancestor pin is in
+			// effect (isEmpty) and the field is not inside a []struct
+			// element (locked), where the element is atomic to the list's
+			// backend and an own pin could never find data.
+			if isEmpty && !scope.locked {
+				s.sources = append(s.sources, opt[len("backend="):])
 			}
 		}
 	}

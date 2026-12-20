@@ -447,3 +447,17 @@ func (s *ConfigTestSuite) TestSubConfigBadTarget() {
 	s.EqualError(cfg.Amd2.AppParams.Load(new(string)), want)
 	s.EqualError(cfg.Amd2.AppParams.Load(nil), want)
 }
+
+// TestSubConfigRecursiveTarget: a target reaching itself through a tagged
+// field is a Load error instead of a stack overflow.
+func (s *ConfigTestSuite) TestSubConfigRecursiveTarget() {
+	type node struct {
+		Record int   `config:"record"`
+		Next   *node `config:"next"`
+	}
+	cfg := s.loadSubConfig([]byte(`{"amd2":{"app-params":{"record":3}}}`))
+
+	err := cfg.Amd2.AppParams.Load(&node{})
+
+	s.EqualError(err, "recursive type config.node at field Next is not supported")
+}
