@@ -612,13 +612,12 @@ func (s *fieldSpec) parseTagSpec(tag string, scope parseScope) {
 	}
 }
 
-// candidate is one backend's view at the current nesting level: the content
-// (carrying the encoder used to decode its values) and the data map to look a
-// field's key up in.
+// candidate is one backend's view at the current nesting level: the data map
+// to look a field's key up in. Its values are json.RawMessage whatever the
+// encoder of the backend, so the loader decodes them itself (decode.go).
 type candidate struct {
-	name    string
-	content *backend.Content
-	data    encoder.Data
+	name string
+	data encoder.Data
 }
 
 // resolve populates the bound field tree from the registered backends. Fields
@@ -632,7 +631,7 @@ func (l *Loader) resolve(fields []*field) error {
 		if !ok {
 			continue
 		}
-		cands = append(cands, candidate{name: s.String(), content: c, data: c.Data})
+		cands = append(cands, candidate{name: s.String(), data: c.Data})
 	}
 	return l.resolveWith(fields, cands)
 }
@@ -732,7 +731,7 @@ func (l *Loader) resolveLeaf(f *field, cands []candidate, gerr *[]error) {
 		if !ok {
 			continue
 		}
-		if err := l.decodeLeaf(f, c.content, v); err != nil {
+		if err := l.decodeLeaf(f, v); err != nil {
 			*gerr = append(*gerr, err)
 			continue
 		}
@@ -744,11 +743,11 @@ func (l *Loader) resolveLeaf(f *field, cands []candidate, gerr *[]error) {
 // decodeLeaf decodes a single leaf value into f, decrypting it first when the
 // field carries the `encrypted` option. f.value is always addressable: bind
 // only binds fields of a pointed-to struct or of a slice element.
-func (l *Loader) decodeLeaf(f *field, c *backend.Content, v any) error {
+func (l *Loader) decodeLeaf(f *field, v any) error {
 	if f.encrypted {
-		return l.decodeEncrypted(f, c, v)
+		return l.decodeEncrypted(f, v)
 	}
-	return c.Encoder.Decode(v, f.value.Addr().Interface())
+	return unmarshalLeaf(v, f.value.Addr().Interface())
 }
 
 // resolveStructField resolves a nested struct field. Every candidate that holds
@@ -763,12 +762,12 @@ func (l *Loader) resolveStructField(f *field, cands []candidate, gerr *[]error) 
 		if !ok {
 			continue
 		}
-		childData, err := c.content.Encoder.DecodeData(v)
+		childData, err := splitObject(v)
 		if err != nil {
 			*gerr = append(*gerr, err)
 			continue
 		}
-		childCands = append(childCands, candidate{name: c.name, content: c.content, data: childData})
+		childCands = append(childCands, candidate{name: c.name, data: childData})
 	}
 	if len(childCands) == 0 {
 		return
@@ -788,12 +787,12 @@ func (l *Loader) resolveSubConfig(f *field, cands []candidate, gerr *[]error) {
 		if !ok {
 			continue
 		}
-		data, err := c.content.Encoder.DecodeData(v)
+		data, err := splitObject(v)
 		if err != nil {
 			*gerr = append(*gerr, err)
 			continue
 		}
-		sub.docs = append(sub.docs, subDoc{name: c.name, content: c.content, data: data})
+		sub.docs = append(sub.docs, subDoc{name: c.name, data: data})
 	}
 	if len(sub.docs) == 0 {
 		return
@@ -818,7 +817,7 @@ func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]error) {
 		if !ok {
 			continue
 		}
-		newDatas, err := c.content.Encoder.DecodeDataList(v)
+		newDatas, err := splitList(v)
 		if err != nil {
 			*gerr = append(*gerr, err)
 			continue
@@ -834,7 +833,7 @@ func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]error) {
 			// elemCands is the single backend that supplied the list; because
 			// the element subSpecs are locked (own pins dropped at parse time),
 			// every subfield filters to this one candidate.
-			elemCands := []candidate{{name: c.name, content: c.content, data: newData}}
+			elemCands := []candidate{{name: c.name, data: newData}}
 			l.resolveFields(elemFields, elemCands, gerr)
 			// The element's found flags are gone once this loop moves on, so its
 			// required subfields are validated here. A missing one is collected,
@@ -866,12 +865,12 @@ func validateRequired(fields []*field) []error {
 }
 
 // decodeEncrypted resolves a leaf field tagged with the `encrypted` option.
-// The raw value is decoded into a string with the content's own encoder and
-// handed to the crypto, which decrypts ENC(...) values and passes plain
+// The raw value is decoded into a string like any other leaf (unmarshalLeaf)
+// and handed to the crypto, which decrypts ENC(...) values and passes plain
 // values through unchanged.
-func (l *Loader) decodeEncrypted(f *field, c *backend.Content, v any) error {
+func (l *Loader) decodeEncrypted(f *field, v any) error {
 	var s string
-	if err := c.Encoder.Decode(v, &s); err != nil {
+	if err := unmarshalLeaf(v, &s); err != nil {
 		return err
 	}
 	s, err := l.crypto.DecryptValue(s)

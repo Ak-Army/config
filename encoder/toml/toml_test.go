@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+
+	"github.com/Ak-Army/config/encoder"
 )
 
 type TomlTestSuite struct {
@@ -22,6 +24,24 @@ func (s *TomlTestSuite) TestDecodeData() {
 	var b string
 	s.Require().NoError(enc.Decode(data["b"], &b))
 	s.Require().Equal("two", b)
+}
+
+// TestDecodeDataRawMessageLeaves: the values of a TOML document reach the
+// loader as JSON, like those of every other encoder.
+func (s *TomlTestSuite) TestDecodeDataRawMessageLeaves() {
+	data, err := New().DecodeData([]byte("a = 1\n[t]\nk = \"v\"\n"))
+	s.Require().NoError(err)
+	s.Equal(encoder.Data{"a": json.RawMessage(`1`), "t": json.RawMessage(`{"k":"v"}`)}, data)
+}
+
+func (s *TomlTestSuite) TestDecodeDataInvalidDocument() {
+	_, err := New().DecodeData([]byte("a = "))
+	s.Error(err)
+}
+
+func (s *TomlTestSuite) TestDecodeDataRejectsNaN() {
+	_, err := New().DecodeData([]byte("a = 1\n[db]\nratio = nan"))
+	s.EqualError(err, `toml number at ".db.ratio" is NaN or infinite, JSON cannot represent it`)
 }
 
 // TestDecodeDataList covers arrays of tables. This path previously panicked

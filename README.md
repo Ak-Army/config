@@ -253,8 +253,8 @@ structs and lists, `required`, `encrypted` (the loader's crypto decrypts
 `ENC(...)` values in the target too), per-field source precedence and merging
 across sources. A `backend=` pin on the `SubConfig` field locks the target's
 fields to the same sources, just as it does for a nested struct. Every encoder
-(JSON, YAML, TOML) and backend is supported — the sub-document is decoded with
-the encoder of the source it came from.
+(JSON, YAML, TOML) and backend is supported, and the values of the sub-document
+decode by the same rules as every other value (see [Value decoding](#value-decoding)).
 
 Two more rules:
 
@@ -525,6 +525,57 @@ to the same sources — a subfield's own `backend=` cannot widen or change it.
 file.New(file.WithPath("config.yaml"),
 	file.WithOption(backend.WithEncoder(yaml.New())))
 ```
+
+### Value decoding
+
+The encoder only parses a source: every source hands the loader its values as
+JSON, and the loader decodes each value the same way, whatever the encoder and
+the backend. The rules below go by kind: they apply to a field of a string,
+bool, integer or float kind, named types included (`time.Duration`,
+`type Port int`, `type Mode string`), to a pointer to one, and to the elements
+of a slice or map of one. A type with its own `UnmarshalJSON` or
+`UnmarshalText` is the exception: it decodes the value itself.
+
+- a string holding a number into a number field (`"8080"` → `8080`, `""` →
+  `0`); a fraction into an integer field is truncated towards zero (`"20.7"` →
+  `20`); `true` and `false` into a number field as `1` and `0`;
+- a number into a string field (`42` → `"42"`, but see the warning below);
+- a string into a bool field as `strconv.ParseBool` reads it (`1`, `t`, `T`,
+  `TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`, `false`, `False`), `""` as
+  `false`; a number is not a bool;
+- white space around a number or bool text is trimmed (`"8080\n"`, as read
+  from a secret file);
+- `null` into such a field as its zero value (`nil` for a pointer);
+- an empty array `[]` into a struct or map field as an empty one.
+
+So an environment variable, always a string, loads into an `int` or `bool`
+field (`DEBUG=true`, `DEBUG=1`), and a YAML or TOML file may quote its numbers
+(`port: "8080"`, `ids: [1, "2"]`). A text these rules do not read is a decode
+error, such as `"12abc"` or `"1e3"` into an integer field, or a non-empty array
+into a struct or map field. A `time.Duration` is an integer of nanoseconds:
+`"1500"` loads as `1.5µs`, `1.9` as `1ns`, and `"30s"` is an error. These rules
+belong to the loader: the `jsoniter` configs of the application keep their own
+behaviour.
+
+> **Warning:** YAML and TOML parse a number before the loader sees it, so a
+> string field receives the number re-encoded, not the text as written: YAML
+> `1.10` loads as `"1.1"`, YAML `0123` (an octal number) as `"83"`, and TOML
+> `0o123` as `"83"`. Quote such values (versions, zip codes, numbers with
+> leading zeros) in YAML and TOML. JSON keeps the text of a number: `1.10`
+> loads as `"1.10"`.
+
+> **Changed in v1.4.0:** `encoder/json` used to register jsoniter's `extra`
+> fuzzy decoders globally, for every jsoniter config of the application, and
+> decoded the values of JSON sources with them, while YAML and TOML values
+> decoded strictly. Now the values of every encoder decode through the one path
+> above, and nothing is registered globally: an application whose own
+> `jsoniter` calls rely on fuzzy decoding has to call
+> `extra.RegisterFuzzyDecoders()` itself. The rules are stricter than `extra`
+> was: `"12abc"` (or `"30s"`) and `"1e3"` loaded into an integer field as `12`
+> (`30`) and `1`, and a non-empty array into a struct or map field as an empty
+> one; these are decode errors now. A string loads into a bool field (which
+> `extra` did not support), YAML and TOML values decode leniently too, and white
+> space around a number or bool text is trimmed.
 
 ## Watching / hot-reload
 

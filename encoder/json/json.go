@@ -8,7 +8,6 @@ import (
 	"reflect"
 
 	jsoniter "github.com/json-iterator/go"
-	"github.com/json-iterator/go/extra"
 
 	"github.com/Ak-Army/config/encoder"
 )
@@ -27,9 +26,6 @@ func bytesOf(data any) ([]byte, bool) {
 
 type jsonEncoder struct{}
 
-func init() {
-	extra.RegisterFuzzyDecoders()
-}
 func New() encoder.Encoder {
 	return jsonEncoder{}
 }

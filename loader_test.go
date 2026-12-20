@@ -24,6 +24,7 @@ import (
 	"github.com/Ak-Army/config/backend/memory"
 	"github.com/Ak-Army/config/crypto"
 	"github.com/Ak-Army/config/crypto/aesgcm"
+	"github.com/Ak-Army/config/encoder"
 	"github.com/Ak-Army/config/encoder/toml"
 	"github.com/Ak-Army/config/encoder/yaml"
 )
@@ -563,6 +564,72 @@ BB_Key="aaaa"
 		String: "string",
 		Key:    "key",
 	}, cfg)
+}
+
+// TestLoadEnvStringBool: an env value is a string, and a bool field reads it.
+func (s *ConfigTestSuite) TestLoadEnvStringBool() {
+	type test struct {
+		Debug bool `config:"debug"`
+	}
+	loader := s.envLoader("CFGTEST_DEBUG=true\n")
+
+	s.Equal(test{Debug: true}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+func (s *ConfigTestSuite) TestLoadEnvOneAsTrue() {
+	type test struct {
+		Debug bool `config:"debug"`
+	}
+	loader := s.envLoader("CFGTEST_DEBUG=1\n")
+
+	s.Equal(test{Debug: true}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+// TestLoadEnvYamlEncoderInt: the encoder of an env source does not change how
+// its string values decode.
+func (s *ConfigTestSuite) TestLoadEnvYamlEncoderInt() {
+	type test struct {
+		Port int `config:"port"`
+	}
+	loader := s.envLoader("CFGTEST_PORT=8080\n", env.WithOption(backend.WithEncoder(yaml.New())))
+
+	s.Equal(test{Port: 8080}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+// TestLoadYamlLeavesDecodeLoosely: the leaves of a YAML document decode like
+// those of a JSON one: a string into an int or a bool, a number into a string.
+func (s *ConfigTestSuite) TestLoadYamlLeavesDecodeLoosely() {
+	type test struct {
+		Port  int    `config:"port"`
+		Debug bool   `config:"debug"`
+		Name  string `config:"name"`
+	}
+	loader := s.encodedLoader("port: \"8080\"\ndebug: \"TRUE\"\nname: 42\n", yaml.New())
+
+	s.Equal(test{Port: 8080, Debug: true, Name: "42"}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+// TestLoadYamlNumberIntoStringIsReencoded: YAML parses 1.10 as a number before
+// the loader sees it, so a string field receives the number re-encoded, not
+// the text as written.
+func (s *ConfigTestSuite) TestLoadYamlNumberIntoStringIsReencoded() {
+	type test struct {
+		Version string `config:"version"`
+	}
+	loader := s.encodedLoader("version: 1.10\n", yaml.New())
+
+	s.Equal(test{Version: "1.1"}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+func (s *ConfigTestSuite) TestLoadTomlLeavesDecodeLoosely() {
+	type test struct {
+		Port  int    `config:"port"`
+		Debug bool   `config:"debug"`
+		Name  string `config:"name"`
+	}
+	loader := s.encodedLoader("port = \"8080\"\ndebug = \"TRUE\"\nname = 42\n", toml.New())
+
+	s.Equal(test{Port: 8080, Debug: true, Name: "42"}, loadConfig(s, loader, NewStore[test](nil)))
 }
 
 func (s *ConfigTestSuite) TestTagsBadTagsOrder() {
@@ -1293,7 +1360,8 @@ func (s *ConfigTestSuite) TestLoadCollectsRequiredAndDecodeErrors() {
 
 	s.EqualError(err, "required key 'host' for field 'Host' not found\n"+
 		"required key 'user' for field 'User' not found\n"+
-		"fuzzyIntegerDecoder: not number or string, error found in #0 byte of ...|[1]|..., bigger context ...|[1]|...")
+		"fuzzy decode number: not a number, string, bool or null, error found in #0 byte of ...|[1]|..., "+
+		"bigger context ...|[1]|...")
 	s.Equal(test{Name: "n"}, cfg)
 }
 
@@ -1801,6 +1869,28 @@ func (s *ConfigTestSuite) TestLoadSelfDecodingStructWithKeys() {
 func (s *ConfigTestSuite) memoryLoader(doc string) *Loader {
 	s.T().Helper()
 	loader, err := NewLoader(s.ctx, memory.New(memory.WithDocument([]byte(doc))))
+	s.Require().NoError(err)
+	return loader
+}
+
+// encodedLoader returns a loader whose only source is the document doc, written
+// in the format of enc.
+func (s *ConfigTestSuite) encodedLoader(doc string, enc encoder.Encoder) *Loader {
+	s.T().Helper()
+	source := memory.New(memory.WithDocument([]byte(doc)), memory.WithOption(backend.WithEncoder(enc)))
+	loader, err := NewLoader(s.ctx, source)
+	s.Require().NoError(err)
+	return loader
+}
+
+// envLoader returns a loader whose only source is an env source reading the
+// CFGTEST_ variables of the dotenv file holding defaults, the prefix stripped:
+// the variables of the real environment do not start with it.
+func (s *ConfigTestSuite) envLoader(defaults string, opts ...env.Option) *Loader {
+	s.T().Helper()
+	path := s.createFileForTest([]byte(defaults)).Name()
+	opts = append(opts, env.WithDefaults(path), env.WithStripPrefix("CFGTEST_"))
+	loader, err := NewLoader(s.ctx, env.New(opts...))
 	s.Require().NoError(err)
 	return loader
 }

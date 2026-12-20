@@ -58,19 +58,14 @@ func (t tomlEncoder) Decode(data any, v any) error {
 	return fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
 }
 
+// DecodeData parses TOML source text and re-encodes each top-level value as
+// JSON, like the yaml encoder: the loader decodes every value from the neutral
+// json.RawMessage representation.
 func (t tomlEncoder) DecodeData(data any) (encoder.Data, error) {
-	encoderData := make(encoder.Data)
 	if d, ok := data.([]byte); ok {
-		ret := make(map[string]innerToml)
-		err := toml.Unmarshal(d, &ret)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range ret {
-			encoderData[k] = v
-		}
-		return encoderData, nil
+		return decodeDocument(d)
 	}
+	encoderData := make(encoder.Data)
 	if d, ok := data.(innerToml); ok {
 		ret := make(map[string]json.RawMessage)
 		err := json.Unmarshal(d.InnerToml, &ret)
@@ -97,6 +92,29 @@ func (t tomlEncoder) DecodeData(data any) (encoder.Data, error) {
 	}
 	return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
 }
+
+// decodeDocument parses TOML source text into its top-level values, each
+// re-encoded as a json.RawMessage. A NaN or infinite number is an error naming
+// its key path, checked before json.Marshal, whose error has no location.
+func decodeDocument(text []byte) (encoder.Data, error) {
+	var table map[string]any
+	if err := toml.Unmarshal(text, &table); err != nil {
+		return nil, err
+	}
+	if err := checkTable(table, "."); err != nil {
+		return nil, err
+	}
+	encoderData := make(encoder.Data, len(table))
+	for k, v := range table {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		encoderData[k] = json.RawMessage(raw)
+	}
+	return encoderData, nil
+}
+
 func (t tomlEncoder) DecodeDataList(data any) ([]encoder.Data, error) {
 	if d, ok := data.([]byte); ok {
 		var rets []map[string]json.RawMessage

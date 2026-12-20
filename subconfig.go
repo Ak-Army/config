@@ -4,7 +4,6 @@ import (
 	"errors"
 	"reflect"
 
-	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/encoder"
 )
 
@@ -46,12 +45,10 @@ type SubConfig struct {
 	locked bool
 }
 
-// subDoc is one source's view of the sub-document: the content it came from
-// (carrying the encoder that decodes its values) and its top-level members.
+// subDoc is one source's view of the sub-document: its top-level members.
 type subDoc struct {
-	name    string
-	content *backend.Content
-	data    encoder.Data
+	name string
+	data encoder.Data
 }
 
 // Load resolves the sub-document into target, which must be a pointer to
@@ -93,7 +90,7 @@ func (s *SubConfig) Load(target any) error {
 func (s *SubConfig) candidates() []candidate {
 	cands := make([]candidate, len(s.docs))
 	for i, d := range s.docs {
-		cands[i] = candidate{name: d.name, content: d.content, data: d.data}
+		cands[i] = candidate(d)
 	}
 	return cands
 }

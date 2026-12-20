@@ -133,7 +133,8 @@ func (s *FuzzyTestSuite) TestStringToIntPointer() {
 	s.Equal(20, *v)
 }
 
-// A global extra.RegisterFuzzyDecoders (encoder/json's init) would read 12.
+// extra.RegisterFuzzyDecoders, which encoder/json registered globally before
+// v1.4.0, reads 12.
 func (s *FuzzyTestSuite) TestInvalidStringToIntPointerFails() {
 	_, err := decode(`"12abc"`, (*int)(nil))
 	s.Error(err)
@@ -308,6 +309,21 @@ func (s *FuzzyTestSuite) TestStructFields() {
 	s.Equal(server{Name: "api", Port: 8080, Debug: true}, v)
 }
 
+// jsoniter decodes a named type of a basic kind with the decoder of the
+// predeclared type, so the fuzzy rules apply to it too.
+func (s *FuzzyTestSuite) TestNamedIntType() {
+	type port int
+	v, err := decode(`" 8080\n"`, port(0))
+	s.Require().NoError(err)
+	s.Equal(port(8080), v)
+}
+
+func (s *FuzzyTestSuite) TestSliceElements() {
+	v, err := decode(`[1,"2"]`, []int(nil))
+	s.Require().NoError(err)
+	s.Equal([]int{1, 2}, v)
+}
+
 func (s *FuzzyTestSuite) TestOwnUnmarshalJSONUntouched() {
 	v, err := decode(`"x"`, ownString(""))
 	s.Require().NoError(err)
@@ -337,9 +353,9 @@ func (s *FuzzyTestSuite) TestNonEmptyArrayToStructFails() {
 	s.Error(err)
 }
 
-// The global fuzzy extension of encoder/json (registered until the leaves move
-// to leafJSON) also wraps a struct that decodes itself, so the rule is checked
-// on the extension, not through leafJSON.
+// Checked on the extension, not through leafJSON: an application may register
+// extra.RegisterFuzzyDecoders globally (commonlib does), and its global wrapper
+// applies to leafJSON too and wraps a struct that decodes itself.
 func (s *FuzzyTestSuite) TestEmptyArrayLeavesJSONUnmarshaler() {
 	decoder := &stubDecoder{}
 	got := (&fuzzyExtension{}).DecorateDecoder(reflect2.TypeOf(ownObject{}), decoder)
@@ -352,8 +368,7 @@ func (s *FuzzyTestSuite) TestEmptyArrayLeavesTextUnmarshaler() {
 	s.Same(decoder, got)
 }
 
-// encoder/json's init still registers the global fuzzy string and number
-// decoders in this test binary, but no bool decoder: a string bool shows
+// This test binary links every package of the library: a string bool shows
 // whether leafJSON's extension leaked into the global configs.
 func (s *FuzzyTestSuite) TestGlobalConfigKeepsStrictBool() {
 	var v struct {
@@ -364,26 +379,28 @@ func (s *FuzzyTestSuite) TestGlobalConfigKeepsStrictBool() {
 	s.Error(jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(leaf, &v))
 }
 
-// BenchmarkLeafJSON compares leafJSON with the global fuzzy jsoniter config the
-// loader decodes leaves with today (encoder/json's init registers it), on a
-// string leaf decoded into an int.
+// A string int shows whether the library registers a fuzzy decoder globally,
+// as encoder/json's init did with extra.RegisterFuzzyDecoders before v1.4.0.
+func (s *FuzzyTestSuite) TestGlobalConfigKeepsStrictInt() {
+	var v struct {
+		N int `json:"n"`
+	}
+	leaf := []byte(`{"n":"1"}`)
+	s.Error(jsoniter.Unmarshal(leaf, &v))
+	s.Error(jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(leaf, &v))
+}
+
+// BenchmarkLeafJSON measures leafJSON, the decoder of every leaf the loader
+// loads, on a string leaf decoded into an int.
 func BenchmarkLeafJSON(b *testing.B) {
 	leaf := []byte(`"8080"`)
 	b.Run("api=leafJSON", func(b *testing.B) {
-		benchmarkLeaf(b, leafJSON, leaf)
-	})
-	b.Run("api=globalFuzzy", func(b *testing.B) {
-		benchmarkLeaf(b, jsoniter.ConfigDefault, leaf)
-	})
-}
-
-func benchmarkLeaf(b *testing.B, api jsoniter.API, leaf []byte) {
-	b.Helper()
-	b.ReportAllocs()
-	var port int
-	for b.Loop() {
-		if err := api.Unmarshal(leaf, &port); err != nil {
-			b.Fatal(err)
+		b.ReportAllocs()
+		var port int
+		for b.Loop() {
+			if err := leafJSON.Unmarshal(leaf, &port); err != nil {
+				b.Fatal(err)
+			}
 		}
-	}
+	})
 }
