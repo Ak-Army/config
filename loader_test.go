@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -175,7 +177,7 @@ func (s *ConfigTestSuite) TestLoadRequired() {
 	err = Load(loader, store)
 	s.Nil(err)
 	_, cerr := store.Config()
-	s.NotNil(cerr)
+	s.EqualError(cerr, "required key 'name' for field 'Name' not found")
 }
 
 func (s *ConfigTestSuite) TestLoadOmitempty() {
@@ -336,7 +338,7 @@ func (s *ConfigTestSuite) TestTagsBadBackendValue() {
 	err = Load(loader, store)
 	s.Nil(err)
 	_, cerr := store.Config()
-	s.NotNil(cerr)
+	s.EqualError(cerr, "the backend: 'stor' is not supported")
 }
 
 func (s *ConfigTestSuite) TestNested() {
@@ -403,7 +405,7 @@ func (s *ConfigTestSuite) TestNestedRequired() {
 	err = Load(loader, store)
 	s.Nil(err)
 	cfg, cerr := store.Config()
-	s.Error(cerr, "required key 'key' for field 'NestedKey' not found")
+	s.EqualError(cerr, "required key 'key' for field 'NestedKey' not found")
 	s.Equal(test{
 		Int:    10,
 		String: "string",
@@ -1144,9 +1146,9 @@ func (s *ConfigTestSuite) TestListElementNestedRequired() {
 	store := NewStore[test](nil)
 	s.Nil(Load(loader, store))
 	_, cerr := store.Config()
-	// A required key missing inside a list element surfaces during decode, so
-	// it arrives via the aggregated "data loading errors" path.
-	s.ErrorContains(cerr, "required key 'need' for field 'Need' not found")
+	// The element's required keys are validated while the list resolves, and
+	// a missing one is collected with the other errors of the load.
+	s.EqualError(cerr, "required key 'need' for field 'Need' not found")
 }
 
 // TestEmptyListRequiredSubfield: an empty list whose element type has a required
@@ -1197,6 +1199,131 @@ func (s *ConfigTestSuite) TestNestedRequiredPreservesPartial() {
 	cfg, cerr := store.Config()
 	s.EqualError(cerr, "required key 'key' for field 'NestedKey' not found")
 	s.Equal("partial", cfg.Nested.Asd)
+}
+
+// TestLoadListCollectsMissingRequired: required keys missing from list
+// elements stop neither the list nor the fields after it: every element and
+// the sibling resolve, and each miss is reported.
+func (s *ConfigTestSuite) TestLoadListCollectsMissingRequired() {
+	type item struct {
+		Name string `config:"name,required"`
+		Port int    `config:"port,required"`
+	}
+	type test struct {
+		Items []item `config:"items"`
+		After string `config:"after"`
+	}
+	loader := s.memoryLoader(`{"items":[{"name":"a","port":1},{"port":2},{"name":"c"}],"after":"sibling"}`)
+
+	cfg, err := loadSnapshot(s, loader, NewStore[test](nil))
+
+	s.EqualError(err, "required key 'name' for field 'Name' not found\n"+
+		"required key 'port' for field 'Port' not found")
+	s.Equal(test{Items: []item{{Name: "a", Port: 1}, {Port: 2}, {Name: "c"}}, After: "sibling"}, cfg)
+}
+
+// TestLoadCollectsRequiredAndDecodeErrors: every missing required key and
+// every decode failure of a load is reported, the missing keys first, and the
+// fields without a failure still resolve.
+func (s *ConfigTestSuite) TestLoadCollectsRequiredAndDecodeErrors() {
+	type test struct {
+		Host string `config:"host,required"`
+		Port int    `config:"port"`
+		User string `config:"user,required"`
+		Name string `config:"name"`
+	}
+	loader := s.memoryLoader(`{"port":[1],"name":"n"}`)
+
+	cfg, err := loadSnapshot(s, loader, NewStore[test](nil))
+
+	s.EqualError(err, "required key 'host' for field 'Host' not found\n"+
+		"required key 'user' for field 'User' not found\n"+
+		"fuzzyIntegerDecoder: not number or string, error found in #0 byte of ...|[1]|..., bigger context ...|[1]|...")
+	s.Equal(test{Name: "n"}, cfg)
+}
+
+// TestLoadMissingOptionalStructSkipsRequired: the required keys of a nested
+// struct apply only when the struct itself is configured.
+func (s *ConfigTestSuite) TestLoadMissingOptionalStructSkipsRequired() {
+	type credentials struct {
+		User string `config:"user,required"`
+	}
+	type test struct {
+		Name        string      `config:"name"`
+		Credentials credentials `config:"credentials"`
+	}
+	loader := s.memoryLoader(`{"name":"n"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(test{Name: "n"}, cfg)
+}
+
+// TestLoadMissingOptionalPointerSkipsRequired: the same for a *struct, which
+// stays nil.
+func (s *ConfigTestSuite) TestLoadMissingOptionalPointerSkipsRequired() {
+	type credentials struct {
+		User string `config:"user,required"`
+	}
+	type test struct {
+		Name        string       `config:"name"`
+		Credentials *credentials `config:"credentials"`
+	}
+	loader := s.memoryLoader(`{"name":"n"}`)
+
+	cfg := loadConfig(s, loader, NewStore[test](nil))
+
+	s.Equal(test{Name: "n"}, cfg)
+	s.Nil(cfg.Credentials)
+}
+
+// TestLoadMissingRequiredParentReportsParentOnly: a missing required struct is
+// one miss; its required children are not reported on top of it.
+func (s *ConfigTestSuite) TestLoadMissingRequiredParentReportsParentOnly() {
+	type credentials struct {
+		User string `config:"user,required"`
+	}
+	type test struct {
+		Credentials *credentials `config:"credentials,required"`
+	}
+	loader := s.memoryLoader(`{}`)
+
+	_, err := loadSnapshot(s, loader, NewStore[test](nil))
+
+	s.EqualError(err, "required key 'credentials' for field 'Credentials' not found")
+}
+
+// TestLoadEncryptedErrorWrapsCryptoError: the field error of a value that
+// cannot be decrypted wraps the error of the crypto, so errors.Unwrap reaches
+// it.
+func (s *ConfigTestSuite) TestLoadEncryptedErrorWrapsCryptoError() {
+	type test struct {
+		Password string `config:"password,encrypted"`
+	}
+	envelope := s.encryptForTest(s.testCrypto(0), "s3cr3t")
+	loader := s.memoryLoader(`{"password":"` + envelope + `"}`)
+
+	_, err := loadSnapshot(s, loader, NewStore[test](nil))
+
+	var joined interface{ Unwrap() []error }
+	s.Require().ErrorAs(err, &joined)
+	s.Require().Len(joined.Unwrap(), 1)
+	fieldErr := joined.Unwrap()[0]
+	s.EqualError(fieldErr, "field 'Password': encrypted value found but no decrypter configured")
+	s.EqualError(errors.Unwrap(fieldErr), "encrypted value found but no decrypter configured")
+}
+
+// TestAddSourceErrorWrapsSourceError: the error of a source that fails its
+// first read stays reachable with errors.Is.
+func (s *ConfigTestSuite) TestAddSourceErrorWrapsSourceError() {
+	loader, err := NewLoader(s.ctx)
+	s.Require().NoError(err)
+	missing := filepath.Join(s.T().TempDir(), "missing.json")
+
+	err = loader.AddSource(file.New(file.WithPath(missing)))
+
+	s.ErrorIs(err, fs.ErrNotExist)
+	s.EqualError(err, "source loading errors: open "+missing+": no such file or directory")
 }
 
 // TestAddSourceReloadsStores: AddSource must re-resolve already-registered
@@ -1627,10 +1754,17 @@ func (s *ConfigTestSuite) memoryLoader(doc string) *Loader {
 // test on a load error.
 func loadConfig[T any](s *ConfigTestSuite, loader *Loader, store *Store[T]) T {
 	s.T().Helper()
-	s.Require().NoError(Load(loader, store))
-	cfg, err := store.Config()
+	cfg, err := loadSnapshot(s, loader, store)
 	s.Require().NoError(err)
 	return cfg
+}
+
+// loadSnapshot loads store from loader, failing the test on a structural Load
+// error, and returns the snapshot with the error of the load.
+func loadSnapshot[T any](s *ConfigTestSuite, loader *Loader, store *Store[T]) (T, error) {
+	s.T().Helper()
+	s.Require().NoError(Load(loader, store))
+	return store.Config()
 }
 
 func (s *ConfigTestSuite) createFileForTest(data []byte) *os.File {

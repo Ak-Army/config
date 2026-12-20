@@ -1,9 +1,8 @@
 package config
 
 import (
+	"errors"
 	"reflect"
-
-	"github.com/pkg/errors"
 
 	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/encoder"

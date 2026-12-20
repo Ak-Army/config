@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
-
-	"github.com/pkg/errors"
 
 	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/crypto"
@@ -124,11 +123,11 @@ func (l *Loader) SetCrypto(c *crypto.Crypto) {
 }
 
 func (l *Loader) AddSource(sources ...backend.Backend) error {
-	var gerr []string
+	var gerr []error
 	added := false
 	for _, s := range sources {
 		if err := l.syncSource(s); err != nil {
-			gerr = append(gerr, err.Error())
+			gerr = append(gerr, err)
 			continue
 		}
 		l.mu.Lock()
@@ -146,7 +145,7 @@ func (l *Loader) AddSource(sources ...backend.Backend) error {
 		l.mu.Unlock()
 	}
 	if len(gerr) > 0 {
-		return fmt.Errorf("source loading errors: %s", strings.Join(gerr, "\n"))
+		return fmt.Errorf("source loading errors: %w", errors.Join(gerr...))
 	}
 	return nil
 }
@@ -158,9 +157,9 @@ func (l *Loader) AddSource(sources ...backend.Backend) error {
 // Load returns only structural errors: a store whose snapshot is not a pointer
 // to struct, or a snapshot type the loader cannot describe (a recursive one, or
 // one with a field type that both decodes itself and has config keys). The
-// store is then not registered. Per-load errors (missing required keys,
-// decode failures) are delivered to the store and surfaced via Store.Config, so
-// a bad reload never silently replaces a good snapshot.
+// store is then not registered. Per-load errors (every missing required key and
+// decode failure of the load, joined) are delivered to the store and surfaced
+// via Store.Config, so a bad reload never silently replaces a good snapshot.
 func Load[T any](l *Loader, s *Store[T]) error {
 	to := s.newSnapshot()
 	ref := reflect.ValueOf(to)
@@ -604,21 +603,16 @@ func (l *Loader) resolve(fields []*field) error {
 // resolveWith populates the bound field tree from the given candidates. It is
 // the shared tail of resolve and SubConfig.Load, so a deferred sub-document is
 // resolved (and validated) exactly like the snapshot it was captured from.
+//
+// No failure stops the load: the fields that can be resolved are, and every
+// failure is returned, joined: first the missing required keys outside lists,
+// then, in resolve order, the decode failures and the missing required keys
+// of list elements (gathered while resolving).
 func (l *Loader) resolveWith(fields []*field, cands []candidate) error {
-	var gerr []string
-	if err := l.resolveFields(fields, cands, &gerr); err != nil {
-		return err
-	}
-	// Validate required fields only after every field has been loaded and
-	// written back, so a missing required key never discards the values that
-	// did load into a partially populated struct.
-	if err := validateRequired(fields); err != nil {
-		return err
-	}
-	if len(gerr) > 0 {
-		return fmt.Errorf("data loading errors: %s", strings.Join(gerr, "\n"))
-	}
-	return nil
+	var gerr []error
+	l.resolveFields(fields, cands, &gerr)
+	// The found flags are final only once every field has been resolved.
+	return errors.Join(append(validateRequired(fields), gerr...)...)
 }
 
 // backendRegistered reports whether a backend with the given name is registered.
@@ -653,7 +647,7 @@ func filterCandidates(cands []candidate, sources []string) []candidate {
 // An empty f.sources filters to every candidate (a no-op), a non-empty one
 // narrows to exactly the pinned backends — including inside []struct elements,
 // whose candidate list is already the single backend that supplied the list.
-func (l *Loader) resolveFields(fields []*field, cands []candidate, gerr *[]string) error {
+func (l *Loader) resolveFields(fields []*field, cands []candidate, gerr *[]error) {
 	for _, f := range fields {
 		unsupported := false
 		for _, name := range f.sources {
@@ -661,7 +655,7 @@ func (l *Loader) resolveFields(fields []*field, cands []candidate, gerr *[]strin
 				// Record and skip this field instead of aborting the whole
 				// load: one misconfigured pin must not discard every other
 				// field's value. The error still surfaces via gerr.
-				*gerr = append(*gerr, fmt.Sprintf("the backend: '%s' is not supported", name))
+				*gerr = append(*gerr, fmt.Errorf("the backend: '%s' is not supported", name))
 				unsupported = true
 				break
 			}
@@ -669,30 +663,25 @@ func (l *Loader) resolveFields(fields []*field, cands []candidate, gerr *[]strin
 		if unsupported {
 			continue
 		}
-		if err := l.resolveField(f, filterCandidates(cands, f.sources), gerr); err != nil {
-			return err
-		}
+		l.resolveField(f, filterCandidates(cands, f.sources), gerr)
 		if f.found {
 			f.origValue.Set(f.value)
 		}
 	}
-	return nil
 }
 
 // resolveField dispatches to the leaf, struct, list or sub-document resolver
 // for f.
-func (l *Loader) resolveField(f *field, cands []candidate, gerr *[]string) error {
+func (l *Loader) resolveField(f *field, cands []candidate, gerr *[]error) {
 	switch {
 	case f.spec.handling == handleSubConfig:
 		l.resolveSubConfig(f, cands, gerr)
-		return nil
 	case f.isList:
-		return l.resolveListField(f, cands, gerr)
+		l.resolveListField(f, cands, gerr)
 	case len(f.subFields) != 0:
-		return l.resolveStructField(f, cands, gerr)
+		l.resolveStructField(f, cands, gerr)
 	default:
 		l.resolveLeaf(f, cands, gerr)
-		return nil
 	}
 }
 
@@ -700,14 +689,14 @@ func (l *Loader) resolveField(f *field, cands []candidate, gerr *[]string) error
 // that holds its key. A decode/decrypt failure is recorded but does not abort
 // the whole load, and it leaves the field unfound so a tampered encrypted value
 // is never silently loaded as a zero value.
-func (l *Loader) resolveLeaf(f *field, cands []candidate, gerr *[]string) {
+func (l *Loader) resolveLeaf(f *field, cands []candidate, gerr *[]error) {
 	for _, c := range cands {
 		v, ok := c.data[f.key]
 		if !ok {
 			continue
 		}
 		if err := l.decodeLeaf(f, c.content, v); err != nil {
-			*gerr = append(*gerr, err.Error())
+			*gerr = append(*gerr, err)
 			continue
 		}
 		f.found = true
@@ -716,18 +705,13 @@ func (l *Loader) resolveLeaf(f *field, cands []candidate, gerr *[]string) {
 }
 
 // decodeLeaf decodes a single leaf value into f, decrypting it first when the
-// field carries the `encrypted` option.
+// field carries the `encrypted` option. f.value is always addressable: bind
+// only binds fields of a pointed-to struct or of a slice element.
 func (l *Loader) decodeLeaf(f *field, c *backend.Content, v any) error {
 	if f.encrypted {
 		return l.decodeEncrypted(f, c, v)
 	}
-	var to any
-	if f.value.CanAddr() {
-		to = f.value.Addr().Interface()
-	} else {
-		to = f.value.Interface()
-	}
-	return c.Encoder.Decode(v, to)
+	return c.Encoder.Decode(v, f.value.Addr().Interface())
 }
 
 // resolveStructField resolves a nested struct field. Every candidate that holds
@@ -735,7 +719,7 @@ func (l *Loader) decodeLeaf(f *field, c *backend.Content, v any) error {
 // from different backends (each honouring precedence) — unless the struct is
 // pinned, in which case the subfields' baked sources already lock them to the
 // same backends.
-func (l *Loader) resolveStructField(f *field, cands []candidate, gerr *[]string) error {
+func (l *Loader) resolveStructField(f *field, cands []candidate, gerr *[]error) {
 	childCands := make([]candidate, 0, len(cands))
 	for _, c := range cands {
 		v, ok := c.data[f.key]
@@ -744,23 +728,23 @@ func (l *Loader) resolveStructField(f *field, cands []candidate, gerr *[]string)
 		}
 		childData, err := c.content.Encoder.DecodeData(v)
 		if err != nil {
-			*gerr = append(*gerr, err.Error())
+			*gerr = append(*gerr, err)
 			continue
 		}
 		childCands = append(childCands, candidate{name: c.name, content: c.content, data: childData})
 	}
 	if len(childCands) == 0 {
-		return nil
+		return
 	}
 	f.found = true
-	return l.resolveFields(f.subFields, childCands, gerr)
+	l.resolveFields(f.subFields, childCands, gerr)
 }
 
 // resolveSubConfig captures the sub-document behind f instead of decoding it:
 // every candidate that holds the key contributes its own view, so a later
 // SubConfig.Load resolves the caller's target across the same sources, with the
 // same precedence, as a nested struct field would be resolved here.
-func (l *Loader) resolveSubConfig(f *field, cands []candidate, gerr *[]string) {
+func (l *Loader) resolveSubConfig(f *field, cands []candidate, gerr *[]error) {
 	sub := &SubConfig{loader: l, pin: f.sources, locked: f.spec.locked}
 	for _, c := range cands {
 		v, ok := c.data[f.key]
@@ -769,7 +753,7 @@ func (l *Loader) resolveSubConfig(f *field, cands []candidate, gerr *[]string) {
 		}
 		data, err := c.content.Encoder.DecodeData(v)
 		if err != nil {
-			*gerr = append(*gerr, err.Error())
+			*gerr = append(*gerr, err)
 			continue
 		}
 		sub.docs = append(sub.docs, subDoc{name: c.name, content: c.content, data: data})
@@ -791,7 +775,7 @@ func (l *Loader) resolveSubConfig(f *field, cands []candidate, gerr *[]string) {
 // elemCands below holds only that one candidate, and the element subSpecs were
 // parsed with locked=true so a subfield's own pin was already dropped (it could
 // never find data off the list's backend).
-func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]string) error {
+func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]error) {
 	for _, c := range cands {
 		v, ok := c.data[f.key]
 		if !ok {
@@ -799,7 +783,7 @@ func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]string) e
 		}
 		newDatas, err := c.content.Encoder.DecodeDataList(v)
 		if err != nil {
-			*gerr = append(*gerr, err.Error())
+			*gerr = append(*gerr, err)
 			continue
 		}
 		val := reflect.MakeSlice(f.value.Type(), len(newDatas), len(newDatas))
@@ -814,40 +798,34 @@ func (l *Loader) resolveListField(f *field, cands []candidate, gerr *[]string) e
 			// the element subSpecs are locked (own pins dropped at parse time),
 			// every subfield filters to this one candidate.
 			elemCands := []candidate{{name: c.name, content: c.content, data: newData}}
-			if err := l.resolveFields(elemFields, elemCands, gerr); err != nil {
-				return err
-			}
-			// Each element has its own fresh found flags, so a required subfield
-			// is validated per element — after write-back, so a missing required
-			// key keeps the values that did load.
-			if err := validateRequired(elemFields); err != nil {
-				return err
-			}
+			l.resolveFields(elemFields, elemCands, gerr)
+			// The element's found flags are gone once this loop moves on, so its
+			// required subfields are validated here. A missing one is collected,
+			// so the other elements and the fields after the list still resolve.
+			*gerr = append(*gerr, validateRequired(elemFields)...)
 		}
 		f.found = true
-		return nil
+		return
 	}
-	return nil
 }
 
-// validateRequired walks the bound field tree and returns the first required
-// field that was not found. getFieldData sets the found flags at every depth,
-// so a required field nested arbitrarily deep is validated too. List elements
-// are validated per element during decode (the template subFields of a list
-// only carry an "any element" found flag), so lists are not descended here.
-func validateRequired(fields []*field) error {
+// validateRequired returns an error for every required field of the bound
+// field tree that was not found. resolve sets the found flags at every depth,
+// so a required field nested arbitrarily deep is validated too, but only below
+// a found struct: the required keys of an absent optional struct do not apply,
+// as nothing of it was configured. A list field has no subfields here:
+// resolveListField validates the fields of each element.
+func validateRequired(fields []*field) []error {
+	var missing []error
 	for _, f := range fields {
-		if f.required && !f.found {
-			return fmt.Errorf("required key '%s' for field '%s' not found", f.key, f.name)
-		}
-		if f.isList {
-			continue
-		}
-		if err := validateRequired(f.subFields); err != nil {
-			return err
+		switch {
+		case f.found:
+			missing = append(missing, validateRequired(f.subFields)...)
+		case f.required:
+			missing = append(missing, fmt.Errorf("required key '%s' for field '%s' not found", f.key, f.name))
 		}
 	}
-	return nil
+	return missing
 }
 
 // decodeEncrypted resolves a leaf field tagged with the `encrypted` option.
@@ -861,7 +839,7 @@ func (l *Loader) decodeEncrypted(f *field, c *backend.Content, v any) error {
 	}
 	s, err := l.crypto.DecryptValue(s)
 	if err != nil {
-		return fmt.Errorf("field '%s': %s", f.name, err)
+		return fmt.Errorf("field '%s': %w", f.name, err)
 	}
 	target := f.value
 	switch {
@@ -874,6 +852,5 @@ func (l *Loader) decodeEncrypted(f *field, c *backend.Content, v any) error {
 	default:
 		return fmt.Errorf("field '%s': 'encrypted' option requires a string or *string field", f.name)
 	}
-	f.found = true
 	return nil
 }

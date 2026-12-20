@@ -116,7 +116,7 @@ zero value: `config.NewStore[Settings](&Settings{})`.
 | Token           | Meaning                                                                 |
 |-----------------|-------------------------------------------------------------------------|
 | `<key>`         | Key looked up in the source data.                                       |
-| `required`      | Load fails (via the snapshot error) if the key is not found.            |
+| `required`      | Load fails (via the snapshot error) if the key is not found. Below a nested struct, only when that struct is found (see below). |
 | `encrypted`     | The value may be an `ENC(...)` encrypted string; see [Encrypted values](#encrypted-values). |
 | `backend=<name>`| Only read this field from the source whose name matches `<name>`. May be repeated (`backend=a,backend=b`) to allow several sources. |
 | `-` (as `<key>`)| For a struct field: inline its fields into the parent. Otherwise: skip. |
@@ -126,6 +126,12 @@ the key names the sub-document. A `*config.SubConfig` field keeps its
 sub-document undecoded, see [Sub-configs](#sub-configs). Fields with an empty
 key are ignored: a field with no tag, and a tag with options only
 (`config:",required"`). The data under the empty key `""` is never loaded.
+
+`required` below a nested `struct` or `*struct` is checked only when the
+struct's own key is found. A struct missing from every source is no error
+unless its field is tagged `required` itself: its required fields are not
+reported, and a `*struct` keeps the value `Default()` gave it (`nil` by
+default). A `[]struct` checks the required fields of every element.
 
 A `struct` or `*struct` field whose type has no field with a key is a **leaf**,
 decoded as one value like a string or a number: e.g. `time.Time`, a type with
@@ -480,3 +486,17 @@ There are two error channels:
 - **Per-field** errors (missing required keys, decode failures) are surfaced via
   `store.Config()`'s second return value, so a bad reload never replaces a good
   snapshot silently.
+
+A per-field error does not stop the load: every other field (list elements and
+the fields after them included) is still resolved, and all errors of the load
+are returned together, joined with `errors.Join` — one error per line, the
+missing required keys outside lists first. `errors.Is` and `errors.As` reach
+each of them, as they reach the source errors `AddSource` returns.
+
+> **Changed in v1.4.0:** a load used to report only the first missing required
+> key and drop the decode failures then (inside a list it also left the later
+> elements and the fields after the list unresolved), a required field below a
+> missing optional struct
+> failed the load, and decode failures came as one string prefixed with
+> `data loading errors:`. Code that matches the error text has to follow the
+> new format.
