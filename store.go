@@ -4,6 +4,14 @@ import "sync"
 
 // Handler supplies the type-specific behaviour a Store needs for the
 // configuration struct T.
+//
+// Default and Set run inside the loader, so neither may call back into the
+// configuration. Set runs while the store holds its lock, so the store's
+// Config would wait for that lock: a deadlock. Both run while the loader holds
+// its lock (Default on the reloads of AddSource and the watchers, Set on every
+// load), so config.Load, SubConfig.Load and any Loader method would deadlock
+// the same way. Work that needs them belongs to another goroutine, which Set
+// may wake (see the Handler section of the README).
 type Handler[T any] interface {
 	// Default returns a freshly initialised *T holding the default values. It is
 	// called for every (re)load, so it must return a new value each time.

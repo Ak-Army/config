@@ -107,6 +107,59 @@ A common pattern is to let the configuration struct be its own handler by
 defining `Default` and `Set` on it (as in the quick start above), then passing a
 zero value: `config.NewStore[Settings](&Settings{})`.
 
+### Handler
+
+`Default` and `Set` run inside the loader, so neither may call back into the
+configuration:
+
+- `Set` runs while the store holds its lock, so the store's `Config()` would
+  wait for that lock and deadlock, already on the first `Load`.
+- Both run while the loader holds its lock (`Default` on the reloads of
+  `AddSource` and the watchers, `Set` on every load), so `config.Load`,
+  `SubConfig.Load` and every `Loader` method (`AddSource`, `SetCrypto`) would
+  deadlock the same way.
+
+`Default` could call `Config()` without a deadlock, but it would only see the
+previous snapshot.
+
+Keep `Default` and `Set` to building and adjusting the value they get. Work
+that needs the new configuration (reading it with `Config()`, restarting a
+component with it) belongs to a goroutine of the application, which `Set` may
+wake:
+
+```go
+type handler struct {
+	changed chan struct{} // capacity 1: one pending wake-up is enough
+}
+
+func (h *handler) Default() *Settings { return &Settings{Port: 8080} }
+
+func (h *handler) Set(*Settings) {
+	select {
+	case h.changed <- struct{}{}:
+	default: // a wake-up is already pending
+	}
+}
+
+h := &handler{changed: make(chan struct{}, 1)}
+store := config.NewStore[Settings](h)
+// config.Load(loader, store) ...
+
+go func() {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.changed:
+			// Outside the loader: Config waits until the store holds the new
+			// snapshot, then returns it.
+			cfg, err := store.Config()
+			// apply cfg ...
+		}
+	}
+}()
+```
+
 ## The `config` tag
 
 ```
@@ -258,6 +311,10 @@ cr, err := crypto.New("config.keyring", func(key []byte) (crypto.Decrypter, erro
 if err != nil { ... }
 loader.SetCrypto(cr)
 ```
+
+Call it before `Load`: `SetCrypto` does not reload the stores already loaded,
+so a store loaded before it keeps its snapshot, with the errors of its
+encrypted fields, until the next reload.
 
 Rules:
 
@@ -476,13 +533,20 @@ previously passed to `Load` is re-populated and its next `Config()` returns the
 new snapshot. Watching stops when the `context.Context` given to `NewLoader`
 is cancelled.
 
+That context owns the goroutines that watch the sources (one per watched
+source, `AddSource` included). Cancelling it is the only way to stop them, the
+loader has no `Close`, and it does not wait for them to exit: each one stops
+its watcher when it sees the cancellation. A store passed to `Load` stays
+registered for reloads as long as the loader lives; it cannot be unregistered.
+
 ## Error handling
 
 There are two error channels:
 
 - `Load` (and `NewLoader`/`AddSource`) return **structural** errors — a bad
   target type (not a pointer to struct, a recursive type, or a field type that
-  both decodes itself and has keys), or a source that fails its initial read.
+  both decodes itself and has keys), or a source that fails its initial read
+  or the creation of its watcher.
 - **Per-field** errors (missing required keys, decode failures) are surfaced via
   `store.Config()`'s second return value, so a bad reload never replaces a good
   snapshot silently.
@@ -492,6 +556,16 @@ the fields after them included) is still resolved, and all errors of the load
 are returned together, joined with `errors.Join` — one error per line, the
 missing required keys outside lists first. `errors.Is` and `errors.As` reach
 each of them, as they reach the source errors `AddSource` returns.
+
+A source starts in two steps: every source is read and its watcher created
+first, and only then are the sources registered and watched. So a failing
+`NewLoader` leaves nothing running: it stops the watchers it has created and
+returns the error of the failing source, without a loader. To retry, build new
+backend instances rather than passing the same ones again, as a backend may
+keep state from its reads: the env backend lets the real environment win over
+its defaults file only on its first `Read`, a reused instance lets the file
+win. `AddSource` registers and watches the sources that start, leaves out the
+failing ones, and returns their errors.
 
 > **Changed in v1.4.0:** a load used to report only the first missing required
 > key and drop the decode failures then (inside a list it also left the later

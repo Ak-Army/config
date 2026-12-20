@@ -99,18 +99,35 @@ type field struct {
 	found     bool
 }
 
+// openedSource is a source past the first phase of its start: read once, its
+// watcher created but not watching yet.
+type openedSource struct {
+	backend backend.Backend
+	content *backend.Content
+	watcher backend.Watcher // nil: the source is not watched
+}
+
+// NewLoader reads every source and starts watching the ones with a watcher,
+// until ctx is cancelled. If a source fails, it stops the watchers created so
+// far and returns the error of that source: no loader is left running.
 func NewLoader(ctx context.Context, sources ...backend.Backend) (*Loader, error) {
 	l := &Loader{
-		backend:     sources,
 		ctx:         ctx,
 		maps:        make(map[backend.Backend]*backend.Content),
 		structCache: make(map[specKey][]*fieldSpec),
 	}
-	for _, s := range l.backend {
-		if err := l.syncSource(s); err != nil {
+	opened := make([]openedSource, 0, len(sources))
+	for _, s := range sources {
+		o, err := openSource(s)
+		if err != nil {
+			stopWatchers(opened)
 			return nil, err
 		}
+		opened = append(opened, o)
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.register(opened)
 	return l, nil
 }
 
@@ -122,23 +139,27 @@ func (l *Loader) SetCrypto(c *crypto.Crypto) {
 	l.mu.Unlock()
 }
 
+// AddSource adds the sources after the registered ones, started like NewLoader
+// starts them, then reloads every registered store. A failing source is left
+// out; the others are added, and the errors of the failing ones are returned,
+// joined.
 func (l *Loader) AddSource(sources ...backend.Backend) error {
 	var gerr []error
-	added := false
+	opened := make([]openedSource, 0, len(sources))
 	for _, s := range sources {
-		if err := l.syncSource(s); err != nil {
+		o, err := openSource(s)
+		if err != nil {
 			gerr = append(gerr, err)
 			continue
 		}
-		l.mu.Lock()
-		l.backend = append(l.backend, s)
-		l.mu.Unlock()
-		added = true
+		opened = append(opened, o)
 	}
-	// Re-resolve the already-registered stores so the new source's values take
-	// effect immediately, rather than only after an unrelated watcher event.
-	if added {
+	if len(opened) > 0 {
 		l.mu.Lock()
+		l.register(opened)
+		// Re-resolve the already-registered stores so the new source's values
+		// take effect immediately, rather than only after an unrelated watcher
+		// event.
 		for _, c := range l.backendWatcher {
 			l.load(c)
 		}
@@ -218,45 +239,61 @@ func (l *Loader) specsFor(t reflect.Type, scope parseScope) ([]*fieldSpec, error
 	return specs, nil
 }
 
-func (l *Loader) syncSource(s backend.Backend) error {
+// openSource is the first phase of starting a source: its first read and the
+// creation of its watcher. It starts nothing, so a source that is never
+// registered only needs its watcher stopped (see stopWatchers).
+func openSource(s backend.Backend) (openedSource, error) {
 	c, err := s.Read()
 	if err != nil {
-		return err
+		return openedSource{}, err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.maps[s] = c
-
-	return l.watch(s)
-}
-
-func (l *Loader) watch(s backend.Backend) error {
 	w, err := s.Watcher()
 	if err != nil {
-		return err
+		return openedSource{}, err
 	}
-	if w == nil {
-		return nil
-	}
-	ch := w.Watch()
-	go func() {
-		for {
-			select {
-			case <-l.ctx.Done():
-				w.Stop()
-				return
-			case content := <-ch:
-				l.mu.Lock()
-				l.maps[s] = content
-				for _, config := range l.backendWatcher {
-					l.load(config)
-				}
-				l.mu.Unlock()
-			}
+	return openedSource{backend: s, content: c, watcher: w}, nil
+}
+
+// stopWatchers stops the watchers of opened sources that are not registered.
+func stopWatchers(opened []openedSource) {
+	for _, o := range opened {
+		if o.watcher != nil {
+			o.watcher.Stop()
 		}
-	}()
-	return nil
+	}
+}
+
+// register is the second phase of starting sources: it adds them to the
+// resolution order with their first content and starts watching the ones with
+// a watcher. It must be called with l.mu held.
+func (l *Loader) register(opened []openedSource) {
+	for _, o := range opened {
+		l.backend = append(l.backend, o.backend)
+		l.maps[o.backend] = o.content
+		if o.watcher != nil {
+			ch := o.watcher.Watch()
+			go l.watch(o.backend, o.watcher, ch)
+		}
+	}
+}
+
+// watch reloads every registered store with each content w delivers on ch for
+// s. The loader's context owns it: on cancellation it stops w and returns.
+func (l *Loader) watch(s backend.Backend, w backend.Watcher, ch <-chan *backend.Content) {
+	for {
+		select {
+		case <-l.ctx.Done():
+			w.Stop()
+			return
+		case content := <-ch:
+			l.mu.Lock()
+			l.maps[s] = content
+			for _, config := range l.backendWatcher {
+				l.load(config)
+			}
+			l.mu.Unlock()
+		}
+	}
 }
 
 // parseScope is what the enclosing fields impose on the fields parsed below

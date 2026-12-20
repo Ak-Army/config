@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -587,33 +588,87 @@ func (s *ConfigTestSuite) TestTagsBadTagsOrder() {
 	s.Equal("", cfg.Key)
 }
 
+// TestWatch: content a watched source delivers reloads the loaded stores.
 func (s *ConfigTestSuite) TestWatch() {
 	type test struct {
 		Name string `config:"name,required"`
 		Age  int    `config:"age,required"`
 	}
-	loader, err := NewLoader(s.ctx)
-	s.Nil(err)
-	f := s.createFileForTest([]byte(`{"name":"name","age":10}`))
-	err = loader.AddSource(
-		file.New(file.WithPath(
-			f.Name(),
-		), file.WithWatchInterval(1*time.Second),
-			file.WithOption(backend.WithWatcher())),
-	)
-	s.Nil(err)
+	src := newWatchedSource("watched", `{"name":"name","age":10}`)
+	loader, err := NewLoader(s.ctx, src)
+	s.Require().NoError(err)
 	store := NewStore[test](nil)
-	err = Load(loader, store)
-	s.Nil(err)
-	_, cerr := store.Config()
-	s.Nil(cerr)
-	f.Seek(0, 0)
-	f.WriteString(`{"name":"name2","age":10}`)
-	f.Sync()
-	time.Sleep(4 * time.Second)
+	s.Equal(test{Name: "name", Age: 10}, loadConfig(s, loader, store))
+
+	s.deliver(src, `{"name":"name2","age":10}`)
+
 	cfg, cerr := store.Config()
-	s.Nil(cerr)
-	s.Equal("name2", cfg.Name)
+	s.NoError(cerr)
+	s.Equal(test{Name: "name2", Age: 10}, cfg)
+}
+
+// TestNewLoaderSourceErrorStopsWatchers: when a source fails, NewLoader stops
+// the watchers it has created and starts none of them.
+func (s *ConfigTestSuite) TestNewLoaderSourceErrorStopsWatchers() {
+	good := newWatchedSource("good", `{"key":"value"}`)
+	bad := newWatchedSource("bad", `{}`)
+	bad.readErr = errors.New("bad: unreachable")
+
+	loader, err := NewLoader(s.ctx, good, bad)
+
+	s.Nil(loader)
+	s.EqualError(err, "bad: unreachable")
+	s.Equal(int32(1), good.reads.Load())
+	s.Equal(int32(1), bad.reads.Load())
+	s.Equal(int32(0), good.watcher.watches.Load())
+	s.Equal(int32(1), good.watcher.stops.Load())
+	s.Equal(int32(0), bad.watcher.watches.Load())
+}
+
+// TestAddSourceKeepsGoodSources: AddSource loads and watches the sources that
+// start, and reports the error of the one that does not.
+func (s *ConfigTestSuite) TestAddSourceKeepsGoodSources() {
+	type test struct {
+		Key string `config:"key"`
+	}
+	loader, err := NewLoader(s.ctx)
+	s.Require().NoError(err)
+	store := NewStore[test](nil)
+	s.Require().NoError(Load(loader, store))
+	good := newWatchedSource("good", `{"key":"value"}`)
+	bad := newWatchedSource("bad", `{}`)
+	bad.readErr = errors.New("bad: unreachable")
+
+	err = loader.AddSource(good, bad)
+
+	s.EqualError(err, "source loading errors: bad: unreachable")
+	s.ErrorIs(err, bad.readErr)
+	s.Equal([]backend.Backend{good}, loader.backend)
+	s.Len(loader.maps, 1)
+	s.Equal(int32(1), good.watcher.watches.Load())
+	cfg, cerr := store.Config()
+	s.NoError(cerr)
+	s.Equal(test{Key: "value"}, cfg)
+	s.deliver(good, `{"key":"changed"}`)
+	cfg, cerr = store.Config()
+	s.NoError(cerr)
+	s.Equal(test{Key: "changed"}, cfg)
+}
+
+// TestAddSourceWatcherErrorLeavesNoContent: a source whose watcher cannot be
+// created is left out entirely, its first content included.
+func (s *ConfigTestSuite) TestAddSourceWatcherErrorLeavesNoContent() {
+	loader, err := NewLoader(s.ctx)
+	s.Require().NoError(err)
+	bad := newWatchedSource("bad", `{"key":"value"}`)
+	bad.watcherErr = errors.New("bad: no watcher")
+
+	err = loader.AddSource(bad)
+
+	s.EqualError(err, "source loading errors: bad: no watcher")
+	s.Empty(loader.backend)
+	s.Empty(loader.maps)
+	s.Equal(int32(0), bad.watcher.watches.Load())
 }
 
 func (s *ConfigTestSuite) TestArray() {
@@ -1775,6 +1830,80 @@ func (s *ConfigTestSuite) createFileForTest(data []byte) *os.File {
 	s.Nil(err)
 	s.files = append(s.files, fh)
 	return fh
+}
+
+// deliverLimit is a safety limit only: a passing run never reaches it.
+const deliverLimit = time.Minute
+
+// watchedSource is a test backend whose watcher the test drives: Read returns
+// doc (a JSON document) or readErr, Watcher returns watcher or watcherErr.
+type watchedSource struct {
+	name       string
+	doc        string
+	readErr    error
+	watcherErr error
+	reads      atomic.Int32 // Read calls
+	watcher    *testWatcher
+}
+
+func newWatchedSource(name, doc string) *watchedSource {
+	return &watchedSource{
+		name:    name,
+		doc:     doc,
+		watcher: &testWatcher{ch: make(chan *backend.Content)},
+	}
+}
+
+func (b *watchedSource) Read() (*backend.Content, error) {
+	b.reads.Add(1)
+	if b.readErr != nil {
+		return nil, b.readErr
+	}
+	return memory.New(memory.WithDocument([]byte(b.doc))).Read()
+}
+
+func (b *watchedSource) Watcher() (backend.Watcher, error) {
+	if b.watcherErr != nil {
+		return nil, b.watcherErr
+	}
+	return b.watcher, nil
+}
+
+func (b *watchedSource) String() string {
+	return b.name
+}
+
+// testWatcher hands the loader the channel the test sends content on.
+type testWatcher struct {
+	ch      chan *backend.Content
+	watches atomic.Int32 // Watch calls
+	stops   atomic.Int32 // Stop calls
+}
+
+func (w *testWatcher) Watch() <-chan *backend.Content {
+	w.watches.Add(1)
+	return w.ch
+}
+
+func (w *testWatcher) Stop() {
+	w.stops.Add(1)
+}
+
+// deliver sends doc as the new content of src and returns once the loader has
+// reloaded its stores with it. The loader's watch goroutine takes the second
+// send only when it is back at its receive, so after the first one is handled;
+// the second carries the same content, so its reload changes nothing.
+func (s *ConfigTestSuite) deliver(src *watchedSource, doc string) {
+	s.T().Helper()
+	c, err := memory.New(memory.WithDocument([]byte(doc))).Read()
+	s.Require().NoError(err)
+	for range 2 {
+		select {
+		case src.watcher.ch <- c:
+		case <-time.After(deliverLimit):
+			s.FailNow("the loader does not watch " + src.name)
+		}
+	}
 }
 
 /*
