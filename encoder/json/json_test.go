@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+
+	"github.com/Ak-Army/config/encoder"
 )
 
 type JsonTestSuite struct {
@@ -21,25 +23,7 @@ func (s *JsonTestSuite) TestEncodeDecode() {
 	s.Require().NoError(err)
 	data, err := enc.DecodeData(b)
 	s.Require().NoError(err)
-	var got int
-	s.Require().NoError(enc.Decode(data["a"], &got))
-	s.Require().Equal(1, got)
-}
-
-// TestDecodeDataListBytes covers the []byte branch, which previously wrote
-// into a nil map and panicked.
-func (s *JsonTestSuite) TestDecodeDataListBytes() {
-	enc := New()
-	list, err := enc.DecodeDataList([]byte(`[{"name":"a","age":1},{"name":"b","age":2}]`))
-	s.Require().NoError(err)
-	s.Require().Len(list, 2)
-	var name string
-	s.Require().NoError(enc.Decode(list[1]["name"], &name))
-	s.Require().Equal("b", name)
-}
-
-func (s *JsonTestSuite) TestDecodeUnknownType() {
-	s.Require().Error(New().Decode(42, new(int)), "expected error for unknown data type")
+	s.Equal(encoder.Data{"a": json.RawMessage(`1`)}, data)
 }
 
 // TestDecodeDataNull mirrors the standard library: a JSON null decodes to an
@@ -56,10 +40,7 @@ func (s *JsonTestSuite) TestDecodeDataNull() {
 func (s *JsonTestSuite) TestDecodeDataEmptyKey() {
 	data, err := New().DecodeData([]byte(`{"":1,"a":2}`))
 	s.Require().NoError(err)
-	s.Require().Len(data, 2)
-	var a int
-	s.Require().NoError(New().Decode(data["a"], &a))
-	s.Require().Equal(2, a)
+	s.Equal(encoder.Data{"": json.RawMessage(`1`), "a": json.RawMessage(`2`)}, data)
 }
 
 // TestDecodeDataNotObject checks that a non-object value is rejected.
@@ -68,26 +49,16 @@ func (s *JsonTestSuite) TestDecodeDataNotObject() {
 	s.Require().Error(err, "expected error for non-object value")
 }
 
-// TestDecodeDataNested verifies raw nested values survive a round trip and stay
-// decodable, which is what the loader relies on for nested structs.
+// TestDecodeDataNested verifies nested values are kept verbatim as raw JSON:
+// the loader splits them further when it resolves a nested struct.
 func (s *JsonTestSuite) TestDecodeDataNested() {
-	data, err := New().DecodeData([]byte(`{"n":{"key":"v"},"i":10}`))
+	data, err := New().DecodeData([]byte(`{"n":{"key":"v"},"l":[{"a":1}],"i":10}`))
 	s.Require().NoError(err)
-	inner, err := New().DecodeData(data["n"])
-	s.Require().NoError(err)
-	var str string
-	s.Require().NoError(New().Decode(inner["key"], &str))
-	s.Require().Equal("v", str)
-	var i int
-	s.Require().NoError(New().Decode(data["i"], &i))
-	s.Require().Equal(10, i)
-}
-
-// TestDecodeDataListEmpty ensures an empty array yields an empty result.
-func (s *JsonTestSuite) TestDecodeDataListEmpty() {
-	list, err := New().DecodeDataList([]byte(`[]`))
-	s.Require().NoError(err)
-	s.Require().Len(list, 0)
+	s.Equal(encoder.Data{
+		"n": json.RawMessage(`{"key":"v"}`),
+		"l": json.RawMessage(`[{"a":1}]`),
+		"i": json.RawMessage(`10`),
+	}, data)
 }
 
 // TestDecodeValue covers the single-value parse path: a scalar, an object and a

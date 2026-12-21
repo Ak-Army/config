@@ -99,19 +99,23 @@ func (s *ConsulTestSuite) mustReadServed(c *consul) *backend.Content {
 	return content
 }
 
-func (s *ConsulTestSuite) stringAt(data encoder.Data, enc encoder.Encoder, key string) string {
+// stringAt decodes the JSON string leaf at key.
+func (s *ConsulTestSuite) stringAt(data encoder.Data, key string) string {
 	s.T().Helper()
-	s.Require().Contains(data, key)
 	var value string
-	s.Require().NoError(enc.Decode(data[key], &value))
+	s.Require().NoError(json.Unmarshal([]byte(s.rawAt(data, key)), &value))
 	return value
 }
 
-func (s *ConsulTestSuite) tableAt(content *backend.Content, key string) encoder.Data {
+// tableAt splits the JSON object leaf at key into its members.
+func (s *ConsulTestSuite) tableAt(data encoder.Data, key string) encoder.Data {
 	s.T().Helper()
-	s.Require().Contains(content.Data, key)
-	table, err := content.Encoder.DecodeData(content.Data[key])
-	s.Require().NoError(err)
+	var members map[string]json.RawMessage
+	s.Require().NoError(json.Unmarshal([]byte(s.rawAt(data, key)), &members))
+	table := make(encoder.Data, len(members))
+	for k, v := range members {
+		table[k] = v
+	}
 	return table
 }
 
@@ -141,7 +145,7 @@ func (s *ConsulTestSuite) TestReadNilClient() {
 func (s *ConsulTestSuite) TestReadServesKeysBelowPrefix() {
 	s.agent.set(kvPair("cfg/host", `"localhost"`, 1))
 	content := s.mustReadServed(s.newServedConsul())
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 func (s *ConsulTestSuite) TestReadListError() {
@@ -179,7 +183,7 @@ func (s *ConsulTestSuite) TestReadWithoutContext() {
 	c := s.newServedConsul()
 	c.opts.Context = nil
 	content := s.mustReadServed(c)
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 func (s *ConsulTestSuite) TestReadDropsOnlyTheNaNKey() {
@@ -232,14 +236,8 @@ func (s *ConsulTestSuite) TestReadKV() {
 	s.Require().NoError(err)
 	// Values must survive verbatim: a []byte stored into the map would be
 	// base64-encoded by the JSON encoder.
-	var host string
-	s.Require().NoError(content.Encoder.Decode(content.Data["host"], &host))
-	s.Require().Equal("localhost", host)
-	dbData, err := content.Encoder.DecodeData(content.Data["db"])
-	s.Require().NoError(err)
-	var dbName string
-	s.Require().NoError(content.Encoder.Decode(dbData["name"], &dbName))
-	s.Require().Equal("cfg", dbName)
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
+	s.Equal("cfg", s.stringAt(s.tableAt(content.Data, "db"), "name"))
 }
 
 // assertTableDocument: each consul value is a document in the configured
@@ -248,7 +246,7 @@ func (s *ConsulTestSuite) TestReadKV() {
 func (s *ConsulTestSuite) assertTableDocument(enc encoder.Encoder, document string) {
 	s.T().Helper()
 	content := s.mustRead(New(WithOption(backend.WithEncoder(enc))).(*consul), kvPair("db", document, 1))
-	s.Equal("cfg", s.stringAt(s.tableAt(content, "db"), content.Encoder, "name"))
+	s.Equal("cfg", s.stringAt(s.tableAt(content.Data, "db"), "name"))
 }
 
 func (s *ConsulTestSuite) TestReadKVJSONTableDocument() {
@@ -273,19 +271,7 @@ func (s *ConsulTestSuite) TestReadKVValueDocumentMerge() {
 		{Key: "db/pass", Value: []byte(`pass = "secret"`)},
 	})
 	s.Require().NoError(err)
-	dbData, err := content.Encoder.DecodeData(content.Data["db"])
-	s.Require().NoError(err)
-	var host string
-	s.Require().NoError(content.Encoder.Decode(dbData["host"], &host))
-	s.Require().Equal("h", host)
-	var port int
-	s.Require().NoError(content.Encoder.Decode(dbData["port"], &port))
-	s.Require().Equal(5432, port)
-	passData, err := content.Encoder.DecodeData(dbData["pass"])
-	s.Require().NoError(err)
-	var pass string
-	s.Require().NoError(content.Encoder.Decode(passData["pass"], &pass))
-	s.Require().Equal("secret", pass)
+	s.JSONEq(`{"host":"h","port":5432,"pass":{"pass":"secret"}}`, s.rawAt(content.Data, "db"))
 }
 
 // TestReadKVTomlScalarSkipped documents the TOML limitation: TOML has no
@@ -300,7 +286,7 @@ func (s *ConsulTestSuite) TestReadKVTomlScalarSkipped() {
 func (s *ConsulTestSuite) TestReadKVStripsPrefix() {
 	c := s.newLoggedConsul(WithStripPrefix("vcc/"))
 	content := s.mustRead(c, kvPair("vcc/", ``, 1), kvPair("vcc/host", `"localhost"`, 1))
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 // TestReadKVMergesValueTableWithPathTable: a table nested in a value composes
@@ -310,9 +296,9 @@ func (s *ConsulTestSuite) TestReadKVMergesValueTableWithPathTable() {
 		kvPair("db", `{"auth":{"user":"u"}}`, 1),
 		kvPair("db/auth", `{"pass":"p"}`, 1),
 	)
-	auth := s.tableAt(&backend.Content{Data: s.tableAt(content, "db"), Encoder: content.Encoder}, "auth")
-	s.Equal("u", s.stringAt(auth, content.Encoder, "user"))
-	s.Equal("p", s.stringAt(auth, content.Encoder, "pass"))
+	auth := s.tableAt(s.tableAt(content.Data, "db"), "auth")
+	s.Equal("u", s.stringAt(auth, "user"))
+	s.Equal("p", s.stringAt(auth, "pass"))
 }
 
 // TestReadKVMergesNestedTables: tables present on both sides of a merge are
@@ -354,14 +340,14 @@ func (s *ConsulTestSuite) TestReadKVSkipsUndecodableKey() {
 		kvPair("host", `"localhost"`, 1),
 	)
 	s.NotContains(content.Data, "cica")
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 func (s *ConsulTestSuite) TestReadKVKeepsLastValidValue() {
 	c := s.newLoggedConsul()
 	s.mustRead(c, kvPair("host", `"localhost"`, 1))
 	content := s.mustRead(c, kvPair("host", `"broken`, 2))
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 func (s *ConsulTestSuite) TestReadKVKeepsLastValidValueWhileKeyStaysBroken() {
@@ -369,7 +355,7 @@ func (s *ConsulTestSuite) TestReadKVKeepsLastValidValueWhileKeyStaysBroken() {
 	s.mustRead(c, kvPair("host", `"localhost"`, 1))
 	s.mustRead(c, kvPair("host", `"broken`, 2))
 	content := s.mustRead(c, kvPair("host", `"broken`, 2), kvPair("other", `1`, 3))
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 func (s *ConsulTestSuite) TestReadKVForgetsLastValidValueOfDeletedKey() {
@@ -385,7 +371,7 @@ func (s *ConsulTestSuite) TestReadKVForgetsLastValidValueOfDeletedKey() {
 func (s *ConsulTestSuite) TestReadKVLastValidTableDropsMergedPaths() {
 	c := s.newLoggedConsul()
 	s.mustRead(c, kvPair("db", `{"name":"cfg"}`, 1), kvPair("db/pass", `"secret"`, 1))
-	db := s.tableAt(s.mustRead(c, kvPair("db", `{broken`, 2)), "db")
+	db := s.tableAt(s.mustRead(c, kvPair("db", `{broken`, 2)).Data, "db")
 	s.Contains(db, "name")
 	s.NotContains(db, "pass")
 }
@@ -397,7 +383,7 @@ func (s *ConsulTestSuite) TestReadKVEmptyValueClearsKey() {
 	s.mustRead(c, kvPair("drain/c/s/e", `["drain"]`, 1), kvPair("host", `"localhost"`, 1))
 	content := s.mustRead(c, kvPair("drain/c/s/e", ``, 2), kvPair("host", `"localhost"`, 1))
 	s.NotContains(content.Data, "drain")
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 	s.Empty(s.logs.all())
 
 	content = s.mustRead(c, kvPair("drain/c/s/e", `{broken`, 3))
@@ -408,14 +394,14 @@ func (s *ConsulTestSuite) TestReadKVSkipsEmptyValueSilently() {
 	c := s.newLoggedConsul()
 	content := s.mustRead(c, kvPair("init", ``, 1), kvPair("host", `"localhost"`, 1))
 	s.NotContains(content.Data, "init")
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 	s.Empty(s.logs.all())
 }
 
 func (s *ConsulTestSuite) TestReadKVSkipsFolderKeySilently() {
 	c := s.newLoggedConsul()
 	content := s.mustRead(c, kvPair("db/", ``, 1), kvPair("db/name", `"cfg"`, 1))
-	s.Equal("cfg", s.stringAt(s.tableAt(content, "db"), content.Encoder, "name"))
+	s.Equal("cfg", s.stringAt(s.tableAt(content.Data, "db"), "name"))
 	s.Empty(s.logs.all())
 }
 
@@ -459,18 +445,7 @@ func (s *ConsulTestSuite) TestReadKVDeepNesting() {
 		{Key: "a/b/other", Value: []byte(`"x"`)},
 	})
 	s.Require().NoError(err)
-	bData, err := content.Encoder.DecodeData(content.Data["a"])
-	s.Require().NoError(err)
-	cData, err := content.Encoder.DecodeData(bData["b"])
-	s.Require().NoError(err)
-	var other string
-	s.Require().NoError(content.Encoder.Decode(cData["other"], &other))
-	s.Require().Equal("x", other)
-	leafData, err := content.Encoder.DecodeData(cData["c"])
-	s.Require().NoError(err)
-	var value int
-	s.Require().NoError(content.Encoder.Decode(leafData["value"], &value))
-	s.Require().Equal(42, value)
+	s.JSONEq(`{"b":{"c":{"value":42},"other":"x"}}`, s.rawAt(content.Data, "a"))
 }
 
 // TestReadPathConflictSkipsLaterKey verifies a key that is both a leaf and a
@@ -478,6 +453,6 @@ func (s *ConsulTestSuite) TestReadKVDeepNesting() {
 // instead of panicking on the type assertion.
 func (s *ConsulTestSuite) TestReadPathConflictSkipsLaterKey() {
 	content := s.mustRead(s.newLoggedConsul(), kvPair("a", `"leaf"`, 1), kvPair("a/b", `"child"`, 1))
-	s.Equal("leaf", s.stringAt(content.Data, content.Encoder, "a"))
+	s.Equal("leaf", s.stringAt(content.Data, "a"))
 	s.Equal("a/b", s.singleWarning()["key"])
 }

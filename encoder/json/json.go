@@ -3,26 +3,12 @@ package json
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
-	"reflect"
 
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/Ak-Army/config/encoder"
 )
-
-// bytesOf normalises the raw representations DecodeData/DecodeDataList accept.
-func bytesOf(data any) ([]byte, bool) {
-	switch d := data.(type) {
-	case json.RawMessage:
-		return d, true
-	case []byte:
-		return d, true
-	default:
-		return nil, false
-	}
-}
 
 type jsonEncoder struct{}
 
@@ -34,26 +20,12 @@ func (j jsonEncoder) Encode(v any) ([]byte, error) {
 	return jsoniter.Marshal(v)
 }
 
-func (j jsonEncoder) Decode(data any, v any) error {
-	if d, ok := data.(json.RawMessage); ok {
-		return jsoniter.Unmarshal(d, v)
-	}
-	if d, ok := data.([]byte); ok {
-		return jsoniter.Unmarshal(d, v)
-	}
-	return fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-}
-
 // DecodeData splits a JSON object into its top-level members, keeping each
-// value as a raw message for a later typed Decode. It streams the object with a
-// single iterator so only one map is built and no intermediate
-// map[string]json.RawMessage is boxed into interface values.
-func (j jsonEncoder) DecodeData(data any) (encoder.Data, error) {
-	d, ok := bytesOf(data)
-	if !ok {
-		return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-	}
-	iter := jsoniter.ConfigDefault.BorrowIterator(d)
+// value as a raw message. It streams the object with a single iterator so only
+// one map is built and no intermediate map[string]json.RawMessage is boxed into
+// interface values.
+func (j jsonEncoder) DecodeData(text []byte) (encoder.Data, error) {
+	iter := jsoniter.ConfigDefault.BorrowIterator(text)
 	defer jsoniter.ConfigDefault.ReturnIterator(iter)
 
 	encoderData := make(encoder.Data)
@@ -75,40 +47,11 @@ func (j jsonEncoder) DecodeData(data any) (encoder.Data, error) {
 	return encoderData, nil
 }
 
-// DecodeDataList splits a JSON array of objects the same way DecodeData splits a
-// single object.
-func (j jsonEncoder) DecodeDataList(data any) ([]encoder.Data, error) {
-	d, ok := bytesOf(data)
-	if !ok {
-		return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-	}
-	iter := jsoniter.ConfigDefault.BorrowIterator(d)
-	defer jsoniter.ConfigDefault.ReturnIterator(iter)
-
-	var list []encoder.Data
-	for iter.ReadArray() {
-		item := make(encoder.Data)
-		iter.ReadMapCB(func(it *jsoniter.Iterator, field string) bool {
-			item[field] = json.RawMessage(it.SkipAndReturnBytes())
-			return true
-		})
-		list = append(list, item)
-	}
-	if err := iterErr(iter); err != nil {
-		return nil, err
-	}
-	return list, nil
-}
-
 // DecodeValue parses a single JSON value (object, array or scalar) into a plain
 // Go value. Numbers are kept as json.Number so they survive a later re-marshal
 // (e.g. by the consul backend) without float64 precision loss.
-func (j jsonEncoder) DecodeValue(data any) (any, error) {
-	d, ok := bytesOf(data)
-	if !ok {
-		return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-	}
-	dec := json.NewDecoder(bytes.NewReader(d))
+func (j jsonEncoder) DecodeValue(text []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(text))
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {

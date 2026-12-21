@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+
+	"github.com/Ak-Army/config/encoder"
 )
 
 type YamlTestSuite struct {
@@ -16,38 +18,67 @@ func TestYaml(t *testing.T) {
 }
 
 func (s *YamlTestSuite) TestDecodeData() {
-	enc := New()
-	data, err := enc.DecodeData([]byte("a: 1\nb: two\n"))
+	data, err := New().DecodeData([]byte("a: 1\nb: two\n"))
 	s.Require().NoError(err)
-	var b string
-	s.Require().NoError(enc.Decode(data["b"], &b))
-	s.Require().Equal("two", b)
+	s.Equal(encoder.Data{"a": json.RawMessage(`1`), "b": json.RawMessage(`"two"`)}, data)
 }
 
 // TestDecodeDataYAML11Scalars ensures unquoted yes/no/on/off stay strings
 // (YAML 1.2 semantics) instead of being resolved to booleans as yaml.v2 did.
 func (s *YamlTestSuite) TestDecodeDataYAML11Scalars() {
-	enc := New()
-	data, err := enc.DecodeData([]byte("region: no\nenabled: true\n"))
+	data, err := New().DecodeData([]byte("region: no\nenabled: true\n"))
 	s.Require().NoError(err)
-	var region string
-	s.Require().NoError(enc.Decode(data["region"], &region))
-	s.Require().Equal("no", region)
-	var enabled bool
-	s.Require().NoError(enc.Decode(data["enabled"], &enabled))
-	s.Require().True(enabled)
+	s.Equal(encoder.Data{"region": json.RawMessage(`"no"`), "enabled": json.RawMessage(`true`)}, data)
 }
 
-// TestDecodeDataList covers the list decoding path, which previously wrote
-// into a nil map and panicked.
-func (s *YamlTestSuite) TestDecodeDataList() {
-	enc := New()
-	list, err := enc.DecodeDataList([]byte("- name: a\n  age: 1\n- name: b\n  age: 2\n"))
+func (s *YamlTestSuite) TestDecodeDataListOfMappings() {
+	data, err := New().DecodeData([]byte("items:\n  - name: a\n    age: 1\n  - name: b\n    age: 2\n"))
 	s.Require().NoError(err)
-	s.Require().Len(list, 2)
-	var age int
-	s.Require().NoError(enc.Decode(list[0]["age"], &age))
-	s.Require().Equal(1, age)
+	s.Equal(encoder.Data{"items": json.RawMessage(`[{"age":1,"name":"a"},{"age":2,"name":"b"}]`)}, data)
+}
+
+func (s *YamlTestSuite) TestDecodeDataStringifiesNestedNonStringKeys() {
+	data, err := New().DecodeData([]byte("codes: {404: x}\n"))
+	s.Require().NoError(err)
+	s.Equal(encoder.Data{"codes": json.RawMessage(`{"404":"x"}`)}, data)
+}
+
+func (s *YamlTestSuite) TestDecodeDataStringifiesTopLevelNonStringKeys() {
+	data, err := New().DecodeData([]byte("404: x\n"))
+	s.Require().NoError(err)
+	s.Equal(encoder.Data{"404": json.RawMessage(`"x"`)}, data)
+}
+
+func (s *YamlTestSuite) TestDecodeDataRejectsNaN() {
+	_, err := New().DecodeData([]byte("db:\n  ratio: .nan\n"))
+	s.EqualError(err, `yaml number at ".db.ratio" is NaN or infinite, JSON cannot represent it`)
+}
+
+func (s *YamlTestSuite) TestDecodeDataRejectsKeysWithTheSameString() {
+	_, err := New().DecodeData([]byte("codes: {1: a, 1.0: b}\n"))
+	s.EqualError(err, `yaml key at ".codes.1" is defined twice once keys become strings`)
+}
+
+func (s *YamlTestSuite) TestDecodeDataEmptyDocument() {
+	data, err := New().DecodeData([]byte(""))
+	s.Require().NoError(err)
+	s.Equal(encoder.Data{}, data)
+}
+
+func (s *YamlTestSuite) TestDecodeDataNull() {
+	data, err := New().DecodeData([]byte("~\n"))
+	s.Require().NoError(err)
+	s.Equal(encoder.Data{}, data)
+}
+
+func (s *YamlTestSuite) TestDecodeDataRejectsSequence() {
+	_, err := New().DecodeData([]byte("- a\n- b\n"))
+	s.EqualError(err, "yaml document is not a mapping")
+}
+
+func (s *YamlTestSuite) TestDecodeDataInvalidDocument() {
+	_, err := New().DecodeData([]byte("a: [1"))
+	s.Error(err)
 }
 
 // TestDecodeValue covers the single-value parse path for a native YAML scalar

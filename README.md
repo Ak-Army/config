@@ -496,9 +496,8 @@ drops only that key, never the whole read or watch update. The key falls back
 to its **last usable value** seen by this process; a key that never had one is
 left out. A deleted key is forgotten, last usable value included, and so is a
 key with an empty value: clearing a key switches it off instead of reviving
-its last usable value. YAML mapping keys that are not strings (`1: a`) are
-usable: they become strings (`"1"`). A null key (`~: a`), or two keys of one
-mapping that become the same string (`1` and `1.0`), make the value unusable.
+its last usable value. Which YAML and TOML values are unusable (null or
+colliding mapping keys, NaN) is described under [Encoders](#encoders).
 
 Each unusable key is logged once per Consul `ModifyIndex` as a warning
 (`Unable to use Consul value`, fields `key`, `modifyIndex`, `lastValidKept`)
@@ -525,6 +524,30 @@ to the same sources — a subfield's own `backend=` cannot widen or change it.
 file.New(file.WithPath("config.yaml"),
 	file.WithOption(backend.WithEncoder(yaml.New())))
 ```
+
+YAML mapping keys that are not strings (`codes: {404: x}`) load as their
+string form (`"404"`), so such a mapping fits a `map[string]string` field. A
+null key (`~: a`), two keys of one mapping that become the same string (`1` and
+`1.0`), and a NaN or infinite number (YAML `.nan`, TOML `nan`), which JSON
+cannot represent, make the document unusable, with an error that names the key
+path but not the value: a file holding one fails to load, a Consul value holding
+one is dropped (see [Unusable Consul values](#unusable-consul-values)).
+
+> **Changed in v1.4.0:** the `encoder.Encoder` interface is narrower: `Decode`
+> and `DecodeDataList` are gone, and `DecodeData` and `DecodeValue` take the
+> document as `[]byte` instead of `any`. An encoder only parses the documents
+> of its format; the loader decodes the values (see below). A custom encoder
+> drops the two methods and takes `[]byte`; code that decoded a value of
+> `backend.Content.Data` with `Content.Encoder.Decode` asserts it to
+> `json.RawMessage` and unmarshals it with `encoding/json`.
+>
+> YAML files now follow the key rules above, as Consul values already did. A
+> non-string key nested in a mapping used to fail the whole file; it now loads
+> as its string form. A top-level one used to load under its source text
+> (`0x1F`, `1.0`, `2024-01-01`); it now loads as its string form (`31`, `1`,
+> `2024-01-01 00:00:00 +0000 UTC`). A top-level null key, dropped silently
+> before, and two top-level keys that become the same string (`1` and `1.0`)
+> now fail the file.
 
 ### Value decoding
 

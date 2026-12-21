@@ -1,6 +1,7 @@
 package env
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,9 +58,7 @@ func (s *EnvTestSuite) TestReadReloadPicksUpChanges() {
 	if err != nil {
 		s.T().Fatal(err)
 	}
-	var v string
-	s.Require().NoError(c.Encoder.Decode(c.Data["reload_key"], &v))
-	s.Require().Equal("first", v)
+	s.Require().Equal(json.RawMessage(`"first"`), c.Data["reload_key"])
 
 	if err := os.WriteFile(path, []byte("RELOAD_KEY=second\n"), 0o600); err != nil {
 		s.T().Fatal(err)
@@ -68,8 +67,7 @@ func (s *EnvTestSuite) TestReadReloadPicksUpChanges() {
 	if err != nil {
 		s.T().Fatal(err)
 	}
-	s.Require().NoError(c.Encoder.Decode(c.Data["reload_key"], &v))
-	s.Require().Equal("second", v)
+	s.Require().Equal(json.RawMessage(`"second"`), c.Data["reload_key"])
 }
 
 // TestReadReloadRemovesDeletedKey: a key removed from the defaults file must
@@ -106,9 +104,7 @@ func (s *EnvTestSuite) TestRealEnvWinsOnFirstLoad() {
 	defer os.Unsetenv("WIN_KEY")
 	c, err := New(WithDefaults(path)).Read()
 	s.Require().NoError(err)
-	var v string
-	s.Require().NoError(c.Encoder.Decode(c.Data["win_key"], &v))
-	s.Require().Equal("fromenv", v)
+	s.Require().Equal(json.RawMessage(`"fromenv"`), c.Data["win_key"])
 }
 
 // TestDoesNotPolluteProcessEnv: reading the defaults file must not write its
@@ -135,10 +131,10 @@ func (s *EnvTestSuite) TestReadDashAlias() {
 	}
 }
 
-// TestReadWithYamlEncoder / TestReadWithTomlEncoder: env values must be
-// decodable with the documented backend.WithEncoder option. Previously the
-// backend stored the encoder's raw Encode output, which yaml/toml Decode
-// rejected ("unknown data type []uint8" / a nil value).
+// TestReadWithYamlEncoder / TestReadWithTomlEncoder: the encoder set with
+// backend.WithEncoder does not change the env values, which reach the loader
+// as JSON strings like those of every other source. Previously the backend
+// stored the encoder's raw Encode output, which yaml/toml rejected.
 func (s *EnvTestSuite) TestReadWithYamlEncoder() {
 	path := s.writeEnvFile("YAMLENC_KEY=value\n")
 	os.Unsetenv("YAMLENC_KEY")
@@ -147,9 +143,7 @@ func (s *EnvTestSuite) TestReadWithYamlEncoder() {
 	if err != nil {
 		s.T().Fatal(err)
 	}
-	var v string
-	s.Require().NoError(c.Encoder.Decode(c.Data["yamlenc_key"], &v))
-	s.Require().Equal("value", v)
+	s.Require().Equal(json.RawMessage(`"value"`), c.Data["yamlenc_key"])
 }
 
 func (s *EnvTestSuite) TestReadWithTomlEncoder() {
@@ -160,7 +154,5 @@ func (s *EnvTestSuite) TestReadWithTomlEncoder() {
 	if err != nil {
 		s.T().Fatal(err)
 	}
-	var v string
-	s.Require().NoError(c.Encoder.Decode(c.Data["tomlenc_key"], &v))
-	s.Require().Equal("value", v)
+	s.Require().Equal(json.RawMessage(`"value"`), c.Data["tomlenc_key"])
 }

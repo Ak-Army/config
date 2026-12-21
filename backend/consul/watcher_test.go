@@ -16,7 +16,7 @@ type nanEncoder struct {
 	encoder.Encoder
 }
 
-func (nanEncoder) DecodeValue(any) (any, error) {
+func (nanEncoder) DecodeValue([]byte) (any, error) {
 	return math.NaN(), nil
 }
 
@@ -45,7 +45,7 @@ func (s *ConsulTestSuite) TestWatchDeliversFirstContent() {
 	w := s.newServedWatcher()
 	defer w.Stop()
 	content := <-w.Watch()
-	s.Equal("localhost", s.stringAt(content.Data, content.Encoder, "host"))
+	s.Equal("localhost", s.stringAt(content.Data, "host"))
 }
 
 // TestWatchDeliversEmptyContentAfterAllKeysDeleted pins the running side of a
@@ -106,5 +106,5 @@ func (s *ConsulTestSuite) TestHandleDeliversDespiteUnusableKey() {
 	w := s.newServedWatcher()
 	go w.handle(1, api.KVPairs{kvPair("cfg/a", `"leaf"`, 1), kvPair("cfg/a/b", `"child"`, 1)})
 	content := <-w.ch
-	s.Equal("leaf", s.stringAt(content.Data, content.Encoder, "a"))
+	s.Equal("leaf", s.stringAt(content.Data, "a"))
 }

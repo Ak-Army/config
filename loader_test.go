@@ -632,6 +632,26 @@ func (s *ConfigTestSuite) TestLoadTomlLeavesDecodeLoosely() {
 	s.Equal(test{Port: 8080, Debug: true, Name: "42"}, loadConfig(s, loader, NewStore[test](nil)))
 }
 
+// TestLoadYamlFileNonStringKeys: a YAML mapping key that is not a string loads
+// as its string form instead of failing the whole file.
+func (s *ConfigTestSuite) TestLoadYamlFileNonStringKeys() {
+	type test struct {
+		Codes map[string]string `config:"codes"`
+	}
+	loader, err := NewLoader(s.ctx, s.yamlFile("codes: {404: x}\n"))
+	s.Require().NoError(err)
+
+	s.Equal(test{Codes: map[string]string{"404": "x"}}, loadConfig(s, loader, NewStore[test](nil)))
+}
+
+// TestLoadYamlFileNaN: JSON has no NaN, so the file is unusable; the error
+// names the key path, not the value.
+func (s *ConfigTestSuite) TestLoadYamlFileNaN() {
+	_, err := NewLoader(s.ctx, s.yamlFile("db:\n  ratio: .nan\n"))
+
+	s.EqualError(err, `yaml number at ".db.ratio" is NaN or infinite, JSON cannot represent it`)
+}
+
 func (s *ConfigTestSuite) TestTagsBadTagsOrder() {
 	type test struct {
 		Key string `config:"backend=store,key"`
@@ -1881,6 +1901,13 @@ func (s *ConfigTestSuite) encodedLoader(doc string, enc encoder.Encoder) *Loader
 	loader, err := NewLoader(s.ctx, source)
 	s.Require().NoError(err)
 	return loader
+}
+
+// yamlFile returns a file source reading the YAML document doc.
+func (s *ConfigTestSuite) yamlFile(doc string) backend.Backend {
+	s.T().Helper()
+	path := s.createFileForTest([]byte(doc)).Name()
+	return file.New(file.WithPath(path), file.WithOption(backend.WithEncoder(yaml.New())))
 }
 
 // envLoader returns a loader whose only source is an env source reading the

@@ -2,9 +2,9 @@ package yaml
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
 
@@ -12,6 +12,8 @@ import (
 
 	"github.com/Ak-Army/config/encoder"
 )
+
+var errNotMapping = errors.New("yaml document is not a mapping")
 
 type yamlEncoder struct{}
 
@@ -23,81 +25,31 @@ func (y yamlEncoder) Encode(v any) ([]byte, error) {
 	return yaml.Marshal(v)
 }
 
-func (y yamlEncoder) Decode(data any, v any) error {
-	if d, ok := data.(json.RawMessage); ok {
-		return json.Unmarshal(d, v)
+// DecodeData parses a YAML document with yaml.v3 (YAML 1.2: only true/false
+// are booleans, so unquoted yes/no/on/off stay strings) whose top level is a
+// mapping, brings it into the JSON data model like DecodeValue and re-encodes
+// each top-level value as JSON.
+func (y yamlEncoder) DecodeData(text []byte) (encoder.Data, error) {
+	v, err := y.DecodeValue(text)
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-}
-
-// DecodeData parses YAML with yaml.v3 (YAML 1.2: only true/false are booleans,
-// so unquoted yes/no/on/off stay strings) and re-encodes each top-level value
-// as JSON, matching the json.RawMessage representation Decode expects.
-func (y yamlEncoder) DecodeData(data any) (encoder.Data, error) {
-	if d, ok := data.([]byte); ok {
-		var yamlMap map[string]any
-		if err := yaml.Unmarshal(d, &yamlMap); err != nil {
-			return nil, err
-		}
-		return toEncoderData(yamlMap)
+	switch top := v.(type) {
+	case nil:
+		return make(encoder.Data), nil
+	case map[string]any:
+		return toEncoderData(top)
+	default:
+		return nil, errNotMapping
 	}
-	if d, ok := data.(json.RawMessage); ok {
-		yamlMap := make(map[string]json.RawMessage)
-		if err := json.Unmarshal(d, &yamlMap); err != nil {
-			return nil, err
-		}
-		encoderData := make(encoder.Data, len(yamlMap))
-		for k, v := range yamlMap {
-			encoderData[k] = v
-		}
-		return encoderData, nil
-	}
-	return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-}
-
-func (y yamlEncoder) DecodeDataList(data any) ([]encoder.Data, error) {
-	if d, ok := data.([]byte); ok {
-		var yamlMaps []map[string]any
-		if err := yaml.Unmarshal(d, &yamlMaps); err != nil {
-			return nil, err
-		}
-		encoderData := make([]encoder.Data, len(yamlMaps))
-		for i, yamlMap := range yamlMaps {
-			ed, err := toEncoderData(yamlMap)
-			if err != nil {
-				return nil, err
-			}
-			encoderData[i] = ed
-		}
-		return encoderData, nil
-	}
-	if d, ok := data.(json.RawMessage); ok {
-		var yamlMaps []map[string]json.RawMessage
-		if err := json.Unmarshal(d, &yamlMaps); err != nil {
-			return nil, err
-		}
-		encoderData := make([]encoder.Data, len(yamlMaps))
-		for i, yamlMap := range yamlMaps {
-			encoderData[i] = make(encoder.Data, len(yamlMap))
-			for k, v := range yamlMap {
-				encoderData[i][k] = v
-			}
-		}
-		return encoderData, nil
-	}
-	return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
 }
 
 // DecodeValue parses a single YAML value (mapping, sequence or scalar) into a
 // plain Go value that marshals into the neutral json.RawMessage representation
 // the loader consumes (see the encoder.Encoder contract).
-func (y yamlEncoder) DecodeValue(data any) (any, error) {
-	raw, ok := rawBytes(data)
-	if !ok {
-		return nil, fmt.Errorf("unknown data type %s", reflect.TypeOf(data))
-	}
+func (y yamlEncoder) DecodeValue(text []byte) (any, error) {
 	var v any
-	if err := yaml.Unmarshal(raw, &v); err != nil {
+	if err := yaml.Unmarshal(text, &v); err != nil {
 		return nil, err
 	}
 	return toJSONModel(v, ".")
@@ -181,23 +133,12 @@ func childPath(path, key string) string {
 	return strings.TrimSuffix(path, ".") + "." + key
 }
 
-// rawBytes normalises the raw representations DecodeValue accepts: a
-// json.RawMessage leaf (from another backend) or native []byte source text.
-func rawBytes(data any) ([]byte, bool) {
-	switch d := data.(type) {
-	case json.RawMessage:
-		return d, true
-	case []byte:
-		return d, true
-	default:
-		return nil, false
-	}
-}
-
 func (y yamlEncoder) String() string {
 	return "yaml"
 }
 
+// toEncoderData re-encodes each value of a mapping already in the JSON data
+// model as a json.RawMessage.
 func toEncoderData(yamlMap map[string]any) (encoder.Data, error) {
 	encoderData := make(encoder.Data, len(yamlMap))
 	for k, v := range yamlMap {

@@ -81,9 +81,10 @@ func (e *env) Read() (*backend.Content, error) {
 				continue
 			}
 		}
-		// Store the value as json.RawMessage: every encoder's Decode accepts
-		// it, unlike the raw []byte an encoder-specific Encode would produce
-		// (and TOML cannot encode a bare string at all).
+		// Store the value as json.RawMessage, the leaf representation the
+		// loader decodes for every source, not the raw []byte an
+		// encoder-specific Encode would produce (and TOML cannot encode a bare
+		// string at all).
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err

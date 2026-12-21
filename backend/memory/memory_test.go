@@ -10,6 +10,7 @@ import (
 	"github.com/Ak-Army/config"
 	"github.com/Ak-Army/config/backend"
 	"github.com/Ak-Army/config/backend/memory"
+	"github.com/Ak-Army/config/encoder/toml"
 	"github.com/Ak-Army/config/encoder/yaml"
 )
 
@@ -53,15 +54,37 @@ func (s *MemoryTestSuite) TestReadNotSet() {
 	s.Error(err)
 }
 
-func (s *MemoryTestSuite) TestValue() {
-	c := s.load(memory.New(memory.WithValue(map[string]any{
+// value is the Go value the WithValue tests serve.
+func value() map[string]any {
+	return map[string]any{
 		"name":  "x",
 		"inner": map[string]any{"count": 3},
 		"list":  []string{"a", "b"},
 		"map":   map[string]int{"k": 1},
-	})))
-	want := settings{Name: "x", Inner: inner{Count: 3}, List: []string{"a", "b"}, Map: map[string]int{"k": 1}, Kept: 7}
-	s.True(reflect.DeepEqual(c, want), "got %+v", c)
+	}
+}
+
+// valueSettings is what value loads as, Kept coming from the default.
+var valueSettings = settings{Name: "x", Inner: inner{Count: 3}, List: []string{"a", "b"}, Map: map[string]int{"k": 1}, Kept: 7}
+
+func (s *MemoryTestSuite) TestValue() {
+	c := s.load(memory.New(memory.WithValue(value())))
+	s.True(reflect.DeepEqual(c, valueSettings), "got %+v", c)
+}
+
+func (s *MemoryTestSuite) TestValueWithYamlEncoder() {
+	c := s.load(memory.New(memory.WithOption(backend.WithEncoder(yaml.New())), memory.WithValue(value())))
+	s.Equal(valueSettings, c)
+}
+
+func (s *MemoryTestSuite) TestValueWithTomlEncoder() {
+	c := s.load(memory.New(memory.WithOption(backend.WithEncoder(toml.New())), memory.WithValue(value())))
+	s.Equal(valueSettings, c)
+}
+
+func (s *MemoryTestSuite) TestValueEncodeError() {
+	_, err := memory.New(memory.WithOption(backend.WithEncoder(toml.New())), memory.WithValue(map[int]string{1: "a"})).Read()
+	s.EqualError(err, "toml: cannot encode a map with non-string key type")
 }
 
 func (s *MemoryTestSuite) TestDocumentWithEncoder() {
